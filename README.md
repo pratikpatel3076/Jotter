@@ -102,7 +102,7 @@ The native Android app applies the same client-side encryption to on-device stor
 3. **Decrypt in memory only** — Notes are decrypted for display; search and filtering run in memory over decrypted content instead of SQL.
 4. **No backup leaks** — The encrypted database and the keystore-wrapped password prefs are excluded from cloud backup and device transfer.
 5. **HTTPS-only sync** — Production builds default to `https://api.jotter.app/api` and reject any cleartext endpoint.
-6. **Sync caveat** — The native sync client pushes notes after decrypting them, so content synced from the Android app reaches the server as plaintext. Local task, attachment, comment, and calendar-link rows are also stored unencrypted. See [Security model](#security-model).
+6. **Encrypted sync** — Sync requires signing in with your Jotter account (More > Settings). Your account password unwraps the account master key on the device; the master key and session tokens are stored encrypted with the AndroidKeyStore key. Note titles and content are encrypted with the master key in the web client's format before they are pushed, and nothing is pushed while signed out. Local task, attachment, comment, and calendar-link rows are still stored unencrypted. See [Security model](#security-model).
 
 ## Security model
 
@@ -122,7 +122,7 @@ Jotter is client-side encrypted at rest. It is not zero-knowledge. Here is exact
 - **A database leak alone enables offline password guessing** against the wrapped master key, with each guess verified by the AES-GCM authentication tag.
 - **Metadata is synced and stored in plaintext**: note type, the source URL of clipped pages, category names, colors, icons, sort order, reminder/due timestamps, pin/favorite/archive flags, notebook and tag metadata, attachment MIME type and size, your email and full name, share recipient emails, and session metadata (device name, IP address, user agent).
 - **Some data types are not encrypted at all.** The backend defines plaintext columns and API routes for task titles, saved-search labels and queries, and calendar-event titles, locations, and attendees. The web app currently keeps these local-only, but anything sent through those routes is stored unencrypted.
-- **The native Android app syncs decrypted content.** It decrypts note title and content before pushing them to the server, so notes synced from the Android shell are stored server-side as plaintext. Its local tasks, attachments, comments, and calendar links are also unencrypted in SQLite.
+- **The native Android app keeps the account master key on the device** (AndroidKeyStore-encrypted) while signed in to sync, so it can encrypt notes without asking for your password each time. Its local tasks, attachments, comments, and calendar links are unencrypted in SQLite.
 - **Google Drive tokens** are Fernet-encrypted at rest, but under the server's own `SECRET_KEY`, so the server can decrypt them.
 
 ### Known accepted risks
@@ -136,9 +136,8 @@ Jotter is client-side encrypted at rest. It is not zero-knowledge. Here is exact
 ### Known bugs
 
 - Password reset and password change update only the bcrypt hash and do not re-wrap the master key, so login after a reset fails and previously synced notes become unreadable. The recovery key is collected on reset but ignored.
-- The native Android app's sync pushes decrypted note content.
 
-Both are tracked in the repository's Issues.
+Tracked in the repository's Issues.
 
 **Status:** personal-use project, not deployed publicly, not independently audited.
 

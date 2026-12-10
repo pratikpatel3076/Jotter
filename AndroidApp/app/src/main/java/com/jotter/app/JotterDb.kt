@@ -9,7 +9,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.security.SecureRandom
-import java.util.Base64
+import android.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -76,6 +76,33 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
                 .putString(USER_PASSWORD_KEY, Base64.encodeToString(encrypted, Base64.DEFAULT))
                 .putString(USER_PASSWORD_IV_KEY, Base64.encodeToString(cipher.iv, Base64.DEFAULT))
                 .apply()
+        }
+
+        /** Stores [value] in [prefs] encrypted with the Android Keystore key; null removes it. */
+        fun sealSecret(prefs: SharedPreferences, name: String, value: ByteArray?) {
+            if (value == null) {
+                prefs.edit().remove(name).remove("${name}_iv").apply()
+                return
+            }
+            val cipher = Cipher.getInstance(ALGORITHM)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
+            prefs.edit()
+                .putString(name, Base64.encodeToString(cipher.doFinal(value), Base64.NO_WRAP))
+                .putString("${name}_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .apply()
+        }
+
+        /** Reads a value stored with [sealSecret], or null if missing or unreadable. */
+        fun openSecret(prefs: SharedPreferences, name: String): ByteArray? {
+            val data = prefs.getString(name, null) ?: return null
+            val iv = prefs.getString("${name}_iv", null) ?: return null
+            return try {
+                val cipher = Cipher.getInstance(ALGORITHM)
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), GCMParameterSpec(GCM_TAG_LENGTH, Base64.decode(iv, Base64.NO_WRAP)))
+                cipher.doFinal(Base64.decode(data, Base64.NO_WRAP))
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
