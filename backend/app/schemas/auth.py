@@ -47,7 +47,12 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str
-    recovery_key: Optional[str] = None
+    # The master key re-wrapped on the client under new_password. The recovery
+    # key itself never leaves the client.
+    encrypted_master_key: str
+    kdf_salt: str
+    # Only sent when the user had no recovery key and started a new vault.
+    recovery_bundle: Optional[str] = None
 
     @field_validator("new_password")
     @classmethod
@@ -57,9 +62,23 @@ class ResetPasswordRequest(BaseModel):
         return v
 
 
+class RecoveryBundleRequest(BaseModel):
+    token: str
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
+    # The current master key re-wrapped on the client under new_password.
+    encrypted_master_key: str
+    kdf_salt: str
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        return v
 
 
 class TokenResponse(BaseModel):

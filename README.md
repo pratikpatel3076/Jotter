@@ -90,7 +90,7 @@ Jotter uses client-side encryption. Here's the chain:
 2. **Master key** — A random master key is generated on signup and encrypted with your derived key. The server stores this encrypted blob along with the salt used for derivation.
 3. **Note encryption** — Each note is encrypted individually with AES-256-GCM using the master key.
 4. **Server storage** — Note titles, content, and attachment bytes reach the backend as ciphertext, but the backend also receives your password at signup/login and holds the wrapped master key, so it can decrypt content. See [Security model](#security-model).
-5. **Recovery** — A 32-byte hex recovery key is generated at signup, but recovery is not implemented (see Security model).
+5. **Recovery** — A 32-byte recovery key is generated at signup and wraps a second copy of the master key. On password reset the client fetches that copy with the reset token, unwraps it with the recovery key (which never leaves the device), and re-wraps the master key under the new password. Without the recovery key, a reset creates a new, empty vault. Changing your password while logged in re-wraps the open master key.
 6. **Offline auth** — The local vault stores enough encrypted material to authenticate without the server.
 
 ### Android at-rest encryption
@@ -113,7 +113,7 @@ Jotter is client-side encrypted at rest. It is not zero-knowledge. Here is exact
 - Note titles and bodies, notebook titles, tag names, and attachment file names, bytes, and search text are encrypted in the client with AES-256-GCM under a random per-user master key before sync. The server stores these fields as ciphertext.
 - The master key is wrapped with a key derived from your password via PBKDF2 (310k iterations, SHA-256). The browser keeps the unwrapped master key in memory only for the logged-in session.
 - Local storage holds ciphertext too: the browser vault (IndexedDB) and the Android `notes` table both store encrypted titles and content.
-- A recovery key is generated at signup, but recovery is not implemented (see Known bugs).
+- A recovery key is generated at signup. It restores access to your notes on password reset; without it, a reset starts a new, empty vault.
 
 ### What is not protected
 
@@ -135,10 +135,9 @@ Jotter is client-side encrypted at rest. It is not zero-knowledge. Here is exact
 
 ### Known bugs
 
-- Password reset and password change update only the bcrypt hash and do not re-wrap the master key, so login after a reset fails and previously synced notes become unreadable. The recovery key is collected on reset but ignored.
 - The native Android app's sync pushes decrypted note content.
 
-Both are tracked in the repository's Issues.
+Tracked in the repository's Issues.
 
 **Status:** personal-use project, not deployed publicly, not independently audited.
 
