@@ -61,10 +61,18 @@ export const authApi = {
   forgotPassword: (email: string) =>
     api.post('/v1/auth/forgot-password', { email }),
 
-  resetPassword: (data: { token: string; new_password: string; recovery_key?: string }) =>
-    api.post('/v1/auth/reset-password', data),
+  getRecoveryBundle: (token: string) =>
+    api.post<{ recovery_bundle: string }>('/v1/auth/reset-password/recovery-bundle', { token }),
 
-  changePassword: (data: { current_password: string; new_password: string }) =>
+  resetPassword: (data: {
+    token: string
+    new_password: string
+    encrypted_master_key: string
+    kdf_salt: string
+    recovery_bundle?: string
+  }) => api.post('/v1/auth/reset-password', data),
+
+  changePassword: (data: { current_password: string; new_password: string; encrypted_master_key: string; kdf_salt: string }) =>
     api.post('/v1/auth/change-password', data),
 
   logout: () => api.post('/v1/auth/logout'),

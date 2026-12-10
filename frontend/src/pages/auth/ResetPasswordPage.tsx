@@ -4,6 +4,13 @@ import { Eye, EyeOff, Lock, Key, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { authApi } from '@/services/api'
+import {
+  generateMasterKey,
+  generateRecoveryKey,
+  recoverMasterKey,
+  wrapMasterKey,
+  InvalidRecoveryKeyError,
+} from '@/crypto/encryption'
 
 export default function ResetPasswordPage() {
   const [params] = useSearchParams()
@@ -15,24 +22,58 @@ export default function ResetPasswordPage() {
   const [showPass, setShowPass] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [useRecovery, setUseRecovery] = useState(false)
+  const [hasRecoveryKey, setHasRecoveryKey] = useState(true)
+  const [acceptNotesLost, setAcceptNotesLost] = useState(false)
+  const [newRecoveryKey, setNewRecoveryKey] = useState<string | null>(null)
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
     if (password !== confirmPassword) { setError('Passwords do not match'); return }
     if (!token) { setError('Invalid reset token'); return }
+    if (password.length < 8) { setError('Password must be at least 8 characters'); return }
+    if (hasRecoveryKey && !recoveryKey.trim()) { setError('Enter your recovery key'); return }
+    if (!hasRecoveryKey && !acceptNotesLost) {
+      setError('Confirm that you understand your existing notes cannot be recovered')
+      return
+    }
     setLoading(true)
     try {
-      await authApi.resetPassword({
-        token,
-        new_password: password,
-        recovery_key: useRecovery ? recoveryKey : undefined,
-      })
-      navigate('/login?reset=success')
+      if (hasRecoveryKey) {
+        // Unlock the existing master key with the recovery key, then re-wrap it
+        // under the new password. The recovery key never leaves this device.
+        const { data } = await authApi.getRecoveryBundle(token)
+        const masterKey = await recoverMasterKey(JSON.parse(data.recovery_bundle), recoveryKey)
+        const wrapped = await wrapMasterKey(masterKey, password)
+        await authApi.resetPassword({
+          token,
+          new_password: password,
+          encrypted_master_key: JSON.stringify(wrapped),
+          kdf_salt: wrapped.salt,
+        })
+        navigate('/login?reset=success')
+      } else {
+        // No recovery key: start a new, empty vault. Notes encrypted with the
+        // old master key stay unreadable.
+        const masterKey = await generateMasterKey()
+        const wrapped = await wrapMasterKey(masterKey, password)
+        const recovery = await generateRecoveryKey(masterKey)
+        await authApi.resetPassword({
+          token,
+          new_password: password,
+          encrypted_master_key: JSON.stringify(wrapped),
+          kdf_salt: wrapped.salt,
+          recovery_bundle: JSON.stringify(recovery.encrypted_with_recovery),
+        })
+        setNewRecoveryKey(recovery.recovery_key)
+      }
     } catch (err: unknown) {
-      const e = err as { response?: { data?: { detail?: string } } }
-      setError(e?.response?.data?.detail ?? 'Failed to reset password')
+      if (err instanceof InvalidRecoveryKeyError) {
+        setError(err.message)
+      } else {
+        const e = err as { response?: { data?: { detail?: string } } }
+        setError(e?.response?.data?.detail ?? 'Failed to reset password')
+      }
     } finally {
       setLoading(false)
     }
@@ -44,6 +85,24 @@ export default function ResetPasswordPage() {
         <div className="text-center">
           <p className="text-red-400 mb-4">Invalid or expired reset link.</p>
           <Link to="/forgot-password" className="text-primary hover:underline">Request new link</Link>
+        </div>
+      </div>
+    )
+  }
+
+  if (newRecoveryKey) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background px-4">
+        <div className="w-full max-w-sm rounded-2xl border border-border/60 bg-surface-1 p-6 shadow-xl">
+          <h2 className="mb-2 text-xl font-semibold">Save your new recovery key</h2>
+          <p className="mb-4 text-sm text-muted-foreground">
+            Your password was reset and a new, empty vault was created. Your old recovery key no longer works.
+            Store this one somewhere safe: it is the only way back into your notes if you forget your password again.
+          </p>
+          <code className="mb-4 block break-all rounded-xl bg-surface-2 p-3 text-xs">{newRecoveryKey}</code>
+          <Button className="w-full" onClick={() => navigate('/login?reset=success')}>
+            I saved it, continue to login
+          </Button>
         </div>
       </div>
     )
@@ -93,28 +152,47 @@ export default function ResetPasswordPage() {
             required
           />
 
-          <div className="rounded-xl border border-border/60 bg-surface-2 p-3">
-            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium mb-2">
+          <div className="space-y-3 rounded-xl border border-border/60 bg-surface-2 p-3">
+            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
               <input
-                type="checkbox"
-                checked={useRecovery}
-                onChange={(e) => setUseRecovery(e.target.checked)}
+                type="radio"
+                name="recovery-mode"
+                checked={hasRecoveryKey}
+                onChange={() => setHasRecoveryKey(true)}
                 className="h-4 w-4 accent-primary"
               />
-              Recovery key (currently has no effect)
+              I have my recovery key
             </label>
-            <p className="text-xs text-muted-foreground mb-2">
-              Resetting your password will make your existing synced notes unreadable. The recovery key does not restore them yet.
-            </p>
-            {useRecovery && (
+            {hasRecoveryKey && (
               <Input
                 label="Recovery Key"
                 type="text"
-                placeholder="XXXX-XXXX-XXXX-XXXX..."
+                placeholder="XX-XX-XX-..."
                 value={recoveryKey}
                 onChange={(e) => setRecoveryKey(e.target.value)}
                 leftIcon={<Key className="h-4 w-4" />}
               />
+            )}
+            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+              <input
+                type="radio"
+                name="recovery-mode"
+                checked={!hasRecoveryKey}
+                onChange={() => setHasRecoveryKey(false)}
+                className="h-4 w-4 accent-primary"
+              />
+              I don't have my recovery key
+            </label>
+            {!hasRecoveryKey && (
+              <label className="flex cursor-pointer items-start gap-2 text-xs text-red-400">
+                <input
+                  type="checkbox"
+                  checked={acceptNotesLost}
+                  onChange={(e) => setAcceptNotesLost(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-primary"
+                />
+                I understand my existing notes will stay encrypted and cannot be read. A new, empty vault will be created.
+              </label>
             )}
           </div>
 
