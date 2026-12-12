@@ -18,6 +18,7 @@ import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.IntentCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.floatingactionbutton.FloatingActionButton
@@ -100,7 +101,7 @@ class MainActivity : AppCompatActivity() {
         if (intent.action != Intent.ACTION_SEND) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
         val title = intent.getStringExtra(Intent.EXTRA_TITLE) ?: "Web clip"
-        val stream = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
         if (!text.isNullOrBlank()) {
             db.createNote(title, text, "webclip", text.takeIf { it.startsWith("http") })
         } else if (stream != null) {
@@ -1255,7 +1256,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Thread {
-            val ops = db.listSyncOperations("pending")
+            // Failed pushes are retried too; oldest first so the newest change lands last.
+            val ops = (db.listSyncOperations("pending") + db.listSyncOperations("failed"))
+                .sortedBy { it.createdAt }
             var ok = true
             ops.forEach { op ->
                 val pushed = when (op.entityType) {

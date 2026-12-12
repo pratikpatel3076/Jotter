@@ -2,6 +2,7 @@ package com.jotter.app
 
 import android.content.Context
 import android.os.Build
+import androidx.core.content.edit
 import org.json.JSONObject
 import java.net.HttpCookie
 import java.net.HttpURLConnection
@@ -26,7 +27,7 @@ class SyncClient(context: Context) {
 
     var serverBaseUrl: String
         get() = prefs.getString("server", null) ?: defaultBaseUrl()
-        set(value) = prefs.edit().putString("server", value.trimEnd('/')).apply()
+        set(value) = prefs.edit { putString("server", value.trimEnd('/')) }
 
     val signedInEmail: String?
         get() = if (masterKey() != null) prefs.getString("email", null) else null
@@ -67,7 +68,7 @@ class SyncClient(context: Context) {
         JotterDb.sealSecret(prefs, "master_key", master)
         JotterDb.sealSecret(prefs, "access_token", access.toByteArray())
         JotterDb.sealSecret(prefs, "refresh_token", resp.cookies["refresh_token"]?.toByteArray())
-        prefs.edit().putString("email", email).remove("access_token").apply()
+        prefs.edit { putString("email", email) }
         master.fill(0)
         return SignInResult.Success
     }
@@ -76,7 +77,7 @@ class SyncClient(context: Context) {
         JotterDb.sealSecret(prefs, "master_key", null)
         JotterDb.sealSecret(prefs, "access_token", null)
         JotterDb.sealSecret(prefs, "refresh_token", null)
-        prefs.edit().remove("email").remove("access_token").apply()
+        prefs.edit { remove("email") }
     }
 
     /** Returns false without sending anything when the vault is not unlocked. */
@@ -163,7 +164,8 @@ class SyncClient(context: Context) {
                     runCatching { HttpCookie.parse(header) }.getOrNull()?.forEach { cookies[it.name] = it.value }
                 }
             Response(code, text, cookies)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("SyncClient", "$method $url failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
