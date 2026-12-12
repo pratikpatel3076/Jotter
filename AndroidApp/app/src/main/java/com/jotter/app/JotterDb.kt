@@ -404,11 +404,25 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
         return salt
     }
 
+    /** The PBKDF2 result for the current password; the salt never changes once created. */
+    @Volatile
+    private var cachedKey: Pair<String, SecretKeySpec>? = null
+
+    /**
+     * PBKDF2 with 310k iterations takes hundreds of milliseconds, so it runs once per
+     * password and is reused: deriving it per encrypt/decrypt froze the note list (ANR).
+     */
     private fun deriveKey(password: String): SecretKeySpec {
+        cachedKey?.let { (cachedPassword, key) -> if (cachedPassword == password) return key }
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val spec = PBEKeySpec(password.toCharArray(), getOrCreateSalt(), PBKDF2_ITERATIONS, KEY_LENGTH)
-        val secret = factory.generateSecret(spec)
-        return SecretKeySpec(secret.encoded, "AES")
+        val key = try {
+            SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+        } finally {
+            spec.clearPassword()
+        }
+        cachedKey = password to key
+        return key
     }
 
     private fun encryptText(plaintext: String, password: String): String {
