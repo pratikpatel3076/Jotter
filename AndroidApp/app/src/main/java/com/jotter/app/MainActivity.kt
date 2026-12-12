@@ -1048,7 +1048,25 @@ class MainActivity : AppCompatActivity() {
         root.addView(TextView(this).apply { text = "Theme" })
         root.addView(theme)
         root.addView(ai)
-        AlertDialog.Builder(this)
+        lateinit var dialog: AlertDialog
+        val email = syncClient.signedInEmail
+        root.addView(TextView(this).apply {
+            text = if (email != null) "Sync account: $email" else "Sync account: not signed in"
+            setPadding(0, dp(12), 0, 0)
+        })
+        root.addView(Button(this).apply {
+            text = if (email != null) "Sign out of sync" else "Sign in to sync"
+            setOnClickListener {
+                dialog.dismiss()
+                if (email != null) {
+                    syncClient.signOut()
+                    Toast.makeText(this@MainActivity, "Signed out of sync", Toast.LENGTH_SHORT).show()
+                } else {
+                    syncSignInDialog()
+                }
+            }
+        })
+        dialog = AlertDialog.Builder(this)
             .setTitle("Settings")
             .setView(root)
             .setPositiveButton("Save") { _, _ ->
@@ -1057,6 +1075,42 @@ class MainActivity : AppCompatActivity() {
                 db.setPreference("local_ai", ai.isChecked.toString())
                 db.addActivity(null, "settings_updated", "density=${density.selectedItem}, theme=${theme.selectedItem}")
                 showHome()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun syncSignInDialog() {
+        val root = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
+        val email = EditText(this).apply {
+            hint = "Email"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+        }
+        val password = EditText(this).apply {
+            hint = "Account password"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        root.addView(TextView(this).apply {
+            text = "Use your Jotter web account. Your password unlocks your encryption key on this device; notes are encrypted before they are synced."
+        })
+        root.addView(email)
+        root.addView(password)
+        AlertDialog.Builder(this)
+            .setTitle("Sign in to sync")
+            .setView(root)
+            .setPositiveButton("Sign in") { _, _ ->
+                val e = email.text.toString().trim()
+                val p = password.text.toString()
+                Thread {
+                    val result = syncClient.signIn(e, p)
+                    runOnUiThread {
+                        val msg = when (result) {
+                            is SyncClient.SignInResult.Success -> "Signed in as $e"
+                            is SyncClient.SignInResult.Failure -> result.message
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    }
+                }.start()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1195,6 +1249,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncAll() {
+        if (!syncClient.isSignedIn) {
+            // Notes are only pushed encrypted with the account key; without it, send nothing.
+            Toast.makeText(this, "Sign in under More > Settings to sync encrypted notes", Toast.LENGTH_LONG).show()
+            return
+        }
         Thread {
             val ops = db.listSyncOperations("pending")
             var ok = true
