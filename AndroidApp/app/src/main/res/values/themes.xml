@@ -1,8 +1,9 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Base application theme. -->
-    <style name="Base.Theme.Jotter" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your light theme here. -->
-        <!-- <item name="colorPrimary">@color/my_light_primary</item> -->
+    <!-- Base application theme. The UI draws dark surfaces in code, so the
+         theme is always dark: text, hints and system bar icons stay light. -->
+    <style name="Base.Theme.Jotter" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/jotter_background</item>
+        <item name="android:textColorHint">@color/jotter_hint</item>
     </style>
 
     <style name="Theme.Jotter" parent="Base.Theme.Jotter" />

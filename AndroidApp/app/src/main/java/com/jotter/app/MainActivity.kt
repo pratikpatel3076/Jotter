@@ -18,6 +18,8 @@ import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,7 +65,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = JotterDb(this, JotterDb.getUserPassword(this))
+        // targetSdk 35+ draws edge-to-edge: keep every screen clear of the status and navigation bars.
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        db = JotterDb(this, JotterDb.getOrCreateUserPassword(this))
         attachmentStore = AttachmentStore(this)
         syncClient = SyncClient(this)
         handleShareIntent(intent)
@@ -104,35 +112,33 @@ class MainActivity : AppCompatActivity() {
     private fun showHome() {
         activeNote = null
         val root = vertical()
-        val header = horizontal().apply {
-            setPadding(dp(16), dp(14), dp(16), dp(8))
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
         TextView(this).apply {
             text = "Jotter"
             textSize = 22f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            header.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            setPadding(dp(16), dp(14), dp(16), dp(4))
+            root.addView(this)
         }
-        Button(this).apply {
-            text = "Sync"
-            setOnClickListener { syncAll() }
-            header.addView(this)
+        val header = horizontal().apply {
+            setPadding(dp(12), 0, dp(12), dp(8))
+            gravity = android.view.Gravity.CENTER_VERTICAL
         }
-        Button(this).apply {
-            text = "Tasks"
-            setOnClickListener { showTasks() }
-            header.addView(this)
-        }
-        Button(this).apply {
-            text = "Dashboard"
-            setOnClickListener { showDashboard() }
-            header.addView(this)
-        }
-        Button(this).apply {
-            text = "More"
-            setOnClickListener { moreDialog() }
-            header.addView(this)
+        listOf<Pair<String, () -> Unit>>(
+            "Sync" to { syncAll() },
+            "Tasks" to { showTasks() },
+            "Dashboard" to { showDashboard() },
+            "More" to { moreDialog() }
+        ).forEach { (label, action) ->
+            Button(this).apply {
+                text = label
+                textSize = 12f
+                isAllCaps = false
+                maxLines = 1
+                setOnClickListener { action() }
+                header.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                })
+            }
         }
         root.addView(header)
 
@@ -193,7 +199,7 @@ class MainActivity : AppCompatActivity() {
         search = EditText(this).apply {
             hint = "Search notes, PDFs, images, attachments"
             setSingleLine(true)
-            setPadding(dp(16), 0, dp(16), 0)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnEditorActionListener { _, _, _ -> refreshList(); hideKeyboard(); true }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit

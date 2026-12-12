@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
+import android.util.Base64
 import java.security.KeyStore
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -36,18 +38,31 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
             keyStore.getEntry(KEYSTORE_KEY_ALIAS, null)?.let {
                 return (it as KeyStore.SecretKeyEntry).secretKey
             }
-            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            kg.init(
-                KeyGenParameterSpec.Builder(
-                    KEYSTORE_KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setKeySize(256)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setIsStrongBoxBacked(true)
-                    .build()
+            // Prefer StrongBox (a dedicated security chip, Android 9+), but many devices and all
+            // emulators lack one: fall back to the regular hardware-backed Android Keystore.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    return generateKeystoreKey(strongBox = true)
+                } catch (_: StrongBoxUnavailableException) {
+                    // No StrongBox on this device.
+                }
+            }
+            return generateKeystoreKey(strongBox = false)
+        }
+
+        private fun generateKeystoreKey(strongBox: Boolean): javax.crypto.SecretKey {
+            val builder = KeyGenParameterSpec.Builder(
+                KEYSTORE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                builder.setIsStrongBoxBacked(true)
+            }
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            kg.init(builder.build())
             return kg.generateKey()
         }
 
@@ -64,6 +79,25 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
             } catch (_: Exception) {
                 ""
             }
+        }
+
+        /**
+         * Returns the secret that note encryption keys are derived from. No password screen
+         * exists yet, so on first launch a random 256-bit secret is generated and stored,
+         * itself encrypted by the Android Keystore key above.
+         * If a stored secret can no longer be decrypted (for example the Keystore key was
+         * wiped), a new one is generated: notes saved under the old secret stay unreadable,
+         * but the app keeps working instead of crashing on every save.
+         */
+        fun getOrCreateUserPassword(context: Context): String {
+            val existing = getUserPassword(context)
+            if (existing.isNotEmpty()) return existing
+            val secret = Base64.encodeToString(
+                ByteArray(32).also { SecureRandom().nextBytes(it) },
+                Base64.NO_WRAP
+            )
+            setUserPassword(context, secret)
+            return secret
         }
 
         fun setUserPassword(context: Context, password: String) {
