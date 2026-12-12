@@ -10,6 +10,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import androidx.core.content.edit
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.UUID
@@ -21,12 +22,13 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenHelper(context, "jotter_native.db", null, 4) {
-    private val prefs: SharedPreferences = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences = context.getSharedPreferences(CRYPTO_PREFS, Context.MODE_PRIVATE)
     companion object {
         const val DEFAULT_NOTEBOOK_ID = "default"
         private const val ALGORITHM = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH = 128
         private const val SALT_KEY = "enc_salt"
+        private const val CRYPTO_PREFS = "jotter_crypto"
         private const val USER_PASSWORD_KEY = "user_password_enc"
         private const val USER_PASSWORD_IV_KEY = "user_password_iv"
         private const val KEYSTORE_KEY_ALIAS = "jotter_db_key"
@@ -66,20 +68,13 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
             return kg.generateKey()
         }
 
-        fun getUserPassword(context: Context): String {
-            val prefs = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
-            val encrypted = prefs.getString(USER_PASSWORD_KEY, null) ?: return ""
-            val ivStr = prefs.getString(USER_PASSWORD_IV_KEY, null) ?: return ""
-            return try {
-                val keystoreKey = getOrCreateKeystoreKey()
-                val iv = Base64.decode(ivStr, Base64.DEFAULT)
-                val cipher = Cipher.getInstance(ALGORITHM)
-                cipher.init(Cipher.DECRYPT_MODE, keystoreKey, GCMParameterSpec(GCM_TAG_LENGTH, iv))
-                String(cipher.doFinal(Base64.decode(encrypted, Base64.DEFAULT)), Charsets.UTF_8)
-            } catch (_: Exception) {
-                ""
-            }
-        }
+        private fun cryptoPrefs(context: Context): SharedPreferences =
+            context.getSharedPreferences(CRYPTO_PREFS, Context.MODE_PRIVATE)
+
+        fun getUserPassword(context: Context): String =
+            openSecret(cryptoPrefs(context), USER_PASSWORD_KEY, USER_PASSWORD_IV_KEY)
+                ?.toString(Charsets.UTF_8)
+                .orEmpty()
 
         /**
          * Returns the secret that note encryption keys are derived from. No password screen
@@ -100,37 +95,34 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
             return secret
         }
 
-        fun setUserPassword(context: Context, password: String) {
-            val prefs = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
-            val keystoreKey = getOrCreateKeystoreKey()
-            val cipher = Cipher.getInstance(ALGORITHM)
-            cipher.init(Cipher.ENCRYPT_MODE, keystoreKey)
-            val encrypted = cipher.doFinal(password.toByteArray(Charsets.UTF_8))
-            prefs.edit()
-                .putString(USER_PASSWORD_KEY, Base64.encodeToString(encrypted, Base64.DEFAULT))
-                .putString(USER_PASSWORD_IV_KEY, Base64.encodeToString(cipher.iv, Base64.DEFAULT))
-                .apply()
-        }
+        fun setUserPassword(context: Context, password: String) =
+            sealSecret(cryptoPrefs(context), USER_PASSWORD_KEY, password.toByteArray(Charsets.UTF_8), USER_PASSWORD_IV_KEY)
 
-        /** Stores [value] in [prefs] encrypted with the Android Keystore key; null removes it. */
-        fun sealSecret(prefs: SharedPreferences, name: String, value: ByteArray?) {
+        /**
+         * Stores [value] in [prefs] encrypted with the Android Keystore key; null removes it.
+         * The IV goes under [ivName] (by default "<name>_iv").
+         */
+        fun sealSecret(prefs: SharedPreferences, name: String, value: ByteArray?, ivName: String = "${name}_iv") {
             if (value == null) {
-                prefs.edit().remove(name).remove("${name}_iv").apply()
+                prefs.edit { remove(name).remove(ivName) }
                 return
             }
             val cipher = Cipher.getInstance(ALGORITHM)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
-            prefs.edit()
-                .putString(name, Base64.encodeToString(cipher.doFinal(value), Base64.NO_WRAP))
-                .putString("${name}_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-                .apply()
+            val sealed = cipher.doFinal(value)
+            prefs.edit {
+                putString(name, Base64.encodeToString(sealed, Base64.NO_WRAP))
+                putString(ivName, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            }
         }
 
         /** Reads a value stored with [sealSecret], or null if missing or unreadable. */
-        fun openSecret(prefs: SharedPreferences, name: String): ByteArray? {
+        fun openSecret(prefs: SharedPreferences, name: String, ivName: String = "${name}_iv"): ByteArray? {
             val data = prefs.getString(name, null) ?: return null
-            val iv = prefs.getString("${name}_iv", null) ?: return null
+            val iv = prefs.getString(ivName, null) ?: return null
             return try {
+                // Base64.decode skips line breaks, so values written with Base64.DEFAULT
+                // by older builds still decode.
                 val cipher = Cipher.getInstance(ALGORITHM)
                 cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), GCMParameterSpec(GCM_TAG_LENGTH, Base64.decode(iv, Base64.NO_WRAP)))
                 cipher.doFinal(Base64.decode(data, Base64.NO_WRAP))
@@ -400,7 +392,7 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
         val existing = prefs.getString(SALT_KEY, null)
         if (existing != null) return Base64.decode(existing, Base64.DEFAULT)
         val salt = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        prefs.edit().putString(SALT_KEY, Base64.encodeToString(salt, Base64.DEFAULT)).apply()
+        prefs.edit { putString(SALT_KEY, Base64.encodeToString(salt, Base64.DEFAULT)) }
         return salt
     }
 
