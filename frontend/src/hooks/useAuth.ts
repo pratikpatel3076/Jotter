@@ -74,9 +74,16 @@ export function useAuth() {
       const resp = await authApi.login({ email: data.email, password: data.password })
       const { user, encrypted_master_key } = resp.data
 
-      // Unwrap master key
+      // Unwrap master key. A failure here is not a network problem, so it must
+      // not fall through to offline login below.
       const wrapped = JSON.parse(encrypted_master_key)
-      const masterKey = await unwrapMasterKey(wrapped, data.password)
+      let masterKey: CryptoKey
+      try {
+        masterKey = await unwrapMasterKey(wrapped, data.password)
+      } catch {
+        setError('Your password was accepted, but it could not unlock your encrypted notes. Reset your password with your recovery key to restore access.')
+        return
+      }
 
       // Update local user
       await saveUser({
@@ -183,9 +190,13 @@ export function useAuth() {
       return
     }
     const wrapped = JSON.parse(localUser.encrypted_master_key)
-    const masterKey = await unwrapMasterKey(wrapped, password).catch(() => {
-      throw new Error('Incorrect password')
-    })
+    let masterKey: CryptoKey
+    try {
+      masterKey = await unwrapMasterKey(wrapped, password)
+    } catch {
+      setError('Incorrect password')
+      return
+    }
     setSessionKey(masterKey, localUser.id)
     setUser({ id: localUser.id, email: localUser.email, full_name: localUser.full_name })
 

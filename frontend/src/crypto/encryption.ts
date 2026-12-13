@@ -218,18 +218,33 @@ export async function generateRecoveryKey(masterKey: CryptoKey): Promise<Recover
   return { recovery_key: recoveryKeyHex, encrypted_with_recovery: dummy }
 }
 
+export class InvalidRecoveryKeyError extends Error {
+  constructor(message = 'That recovery key is not valid for this account.') {
+    super(message)
+    this.name = 'InvalidRecoveryKeyError'
+  }
+}
+
 export async function recoverMasterKey(
   bundle: WrappedMasterKey,
   recoveryKeyHex: string,
 ): Promise<CryptoKey> {
-  const clean = recoveryKeyHex.replace(/-/g, '')
+  const clean = recoveryKeyHex.replace(/[\s-]/g, '')
+  if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new InvalidRecoveryKeyError('A recovery key is 32 pairs of letters and numbers separated by dashes.')
+  }
   const rawRecovery = new Uint8Array(clean.match(/.{2}/g)!.map((h) => parseInt(h, 16)))
   const recKey = await crypto.subtle.importKey('raw', rawRecovery.buffer, { name: ALGORITHM, length: KEY_LENGTH }, false, ['decrypt'])
-  const rawMaster = await crypto.subtle.decrypt(
-    { name: ALGORITHM, iv: b64ToBuf(bundle.iv) },
-    recKey,
-    b64ToBuf(bundle.wrapped),
-  )
+  let rawMaster: ArrayBuffer
+  try {
+    rawMaster = await crypto.subtle.decrypt(
+      { name: ALGORITHM, iv: b64ToBuf(bundle.iv) },
+      recKey,
+      b64ToBuf(bundle.wrapped),
+    )
+  } catch {
+    throw new InvalidRecoveryKeyError()
+  }
   return importKey(rawMaster)
 }
 

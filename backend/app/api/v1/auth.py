@@ -11,7 +11,7 @@ from app.db.database import get_db
 from app.models.models import User, UserSession, PasswordResetToken, GoogleDriveConnection
 from app.schemas.auth import (
     SignupRequest, LoginRequest, RefreshRequest,
-    ForgotPasswordRequest, ResetPasswordRequest,
+    ForgotPasswordRequest, ResetPasswordRequest, RecoveryBundleRequest,
     ChangePasswordRequest, UserResponse, AuthResponse, UpdateMasterKeyRequest,
     GoogleAuthRequest, GoogleDriveConnectRequest,
 )
@@ -260,28 +260,49 @@ async def forgot_password(body: ForgotPasswordRequest, db: AsyncSession = Depend
     return {"detail": "If the email exists, a reset link was sent"}
 
 
-@router.post("/reset-password")
-async def reset_password(body: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
-    email = verify_password_reset_token(body.token)
+async def _resolve_reset_token(token: str, db: AsyncSession) -> tuple[User, PasswordResetToken]:
+    email = verify_password_reset_token(token)
     if not email:
         raise HTTPException(status_code=400, detail="Invalid or expired reset token")
 
     user = await db.scalar(select(User).where(User.email == email))
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
 
-    token_hash = _hash_token(body.token)
     reset_record = await db.scalar(
         select(PasswordResetToken).where(
-            PasswordResetToken.token_hash == token_hash,
+            PasswordResetToken.token_hash == _hash_token(token),
             PasswordResetToken.is_used == False,
             PasswordResetToken.user_id == user.id,
         )
     )
     if not reset_record:
         raise HTTPException(status_code=400, detail="Token already used")
+    return user, reset_record
+
+
+@router.post("/reset-password/recovery-bundle")
+async def get_recovery_bundle(body: RecoveryBundleRequest, db: AsyncSession = Depends(get_db)):
+    """Return the master key wrapped with the user's recovery key.
+
+    The bundle is only useful together with the recovery key, which never
+    reaches the server, so holding a valid reset token is enough to fetch it.
+    """
+    user, _ = await _resolve_reset_token(body.token, db)
+    if not user.recovery_bundle:
+        raise HTTPException(status_code=404, detail="No recovery key is set up for this account")
+    return {"recovery_bundle": user.recovery_bundle}
+
+
+@router.post("/reset-password")
+async def reset_password(body: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
+    user, reset_record = await _resolve_reset_token(body.token, db)
 
     user.hashed_password = hash_password(body.new_password)
+    user.encrypted_master_key = body.encrypted_master_key
+    user.kdf_salt = body.kdf_salt
+    if body.recovery_bundle is not None:
+        user.recovery_bundle = body.recovery_bundle
     reset_record.is_used = True
 
     # Invalidate all sessions
@@ -300,7 +321,11 @@ async def change_password(
 ):
     if not verify_password(body.current_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
+    # Password hash and wrapped master key change together, so the stored key
+    # always unwraps with the password the server accepts.
     current_user.hashed_password = hash_password(body.new_password)
+    current_user.encrypted_master_key = body.encrypted_master_key
+    current_user.kdf_salt = body.kdf_salt
     await db.commit()
     return {"detail": "Password changed successfully"}
 

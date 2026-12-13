@@ -22,7 +22,9 @@ import { importFromJSON, importFromMarkdown } from '@/lib/importNote'
 import { useNotes as useNotesHook } from '@/hooks/useNotes'
 import { requestDriveAppDataToken } from '@/lib/googleIdentity'
 import { uploadEncryptedBackupToAppData } from '@/lib/googleDriveBackup'
-import { getEncryptedBackupPayload } from '@/db/vault'
+import { getEncryptedBackupPayload, getSessionKey } from '@/db/vault'
+import { getUser, saveUser } from '@/db/indexeddb'
+import { wrapMasterKey } from '@/crypto/encryption'
 
 export default function SettingsPage() {
   const navigate = useNavigate()
@@ -393,9 +395,27 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
   async function handleSubmit() {
     setError(null)
     if (newPass !== confirm) { setError('Passwords do not match'); return }
+    if (newPass.length < 8) { setError('Password must be at least 8 characters'); return }
+    const masterKey = getSessionKey()
+    if (!masterKey) { setError('Your vault is locked. Log out and log in again, then change your password.'); return }
     setLoading(true)
     try {
-      await authApi.changePassword({ current_password: current, new_password: newPass })
+      // Re-wrap the open master key under the new password and send it with the
+      // password change, so the server never holds a key the new password can't open.
+      const wrapped = await wrapMasterKey(masterKey, newPass)
+      const encrypted_master_key = JSON.stringify(wrapped)
+      await authApi.changePassword({
+        current_password: current,
+        new_password: newPass,
+        encrypted_master_key,
+        kdf_salt: wrapped.salt,
+      })
+      // Keep the offline copy in step so offline login uses the new password too.
+      const userId = useAuthStore.getState().user?.id
+      const localUser = userId ? await getUser(userId) : undefined
+      if (localUser) {
+        await saveUser({ ...localUser, encrypted_master_key, kdf_salt: wrapped.salt, kdf_iterations: wrapped.kdf_iterations })
+      }
       toast.success('Password changed')
       onClose()
     } catch (e: unknown) {

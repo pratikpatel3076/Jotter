@@ -48,6 +48,10 @@ export function clearSessionKey(): void {
   _userId = null
 }
 
+export function getSessionKey(): CryptoKey | null {
+  return _masterKey
+}
+
 export function isVaultOpen(): boolean {
   return _masterKey !== null && _userId !== null
 }
