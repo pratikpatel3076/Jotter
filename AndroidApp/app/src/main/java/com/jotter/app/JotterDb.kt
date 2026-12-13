@@ -810,6 +810,45 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
         }
     }
 
+    /** Notes with an operation in [status], oldest change first. */
+    fun queuedNoteIds(status: String): List<String> = readableDatabase.rawQuery(
+        "SELECT entity_id FROM sync_ops WHERE entity_type = 'note' AND status = ? GROUP BY entity_id ORDER BY MIN(created_at)",
+        arrayOf(status)
+    ).use { buildList { while (it.moveToNext()) add(it.getString(0)) } }
+
+    /** Settles a note's operations up to [upTo]; later edits stay queued. */
+    fun markNoteOps(noteId: String, status: String, error: String?, upTo: Long) {
+        writableDatabase.update("sync_ops", ContentValues().apply {
+            put("status", status)
+            put("error", error)
+        }, "entity_type = 'note' AND entity_id = ? AND status != 'synced' AND created_at <= ?", arrayOf(noteId, upTo.toString()))
+    }
+
+    fun restoreNote(id: String) {
+        writableDatabase.update("notes", ContentValues().apply {
+            put("is_deleted", 0)
+            put("sync_status", "pending_update")
+            put("updated_at", System.currentTimeMillis())
+        }, "id=?", arrayOf(id))
+        addSyncOperation("note", id, "update")
+    }
+
+    /** Removes a note that was opened and left untouched, without queuing anything. */
+    fun discardIfEmpty(id: String, initialTitle: String, initialContent: String): Boolean {
+        val note = getNote(id) ?: return false
+        val untouched = (note.content.isBlank() || note.content == initialContent) && note.title == initialTitle &&
+            listAttachments(id).isEmpty() && listTasks(id).isEmpty() && listCalendarLinks(id).isEmpty() &&
+            listComments(id).isEmpty() && listShares(id).isEmpty()
+        // Once a copy may be on the server, only a normal delete can remove it.
+        val sent = readableDatabase.rawQuery(
+            "SELECT 1 FROM sync_ops WHERE entity_id = ? AND status = 'synced'", arrayOf(id)
+        ).use { it.moveToFirst() }
+        if (!untouched || sent) return false
+        writableDatabase.delete("sync_ops", "entity_id = ?", arrayOf(id))
+        writableDatabase.delete("notes", "id = ?", arrayOf(id))
+        return true
+    }
+
     fun markSyncOperation(id: String, status: String, error: String? = null) {
         writableDatabase.update("sync_ops", ContentValues().apply {
             put("status", status)

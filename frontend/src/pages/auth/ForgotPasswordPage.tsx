@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Mail, ArrowLeft, ShieldCheck } from 'lucide-react'
+import { Mail, ArrowLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { authApi } from '@/services/api'
@@ -29,9 +29,7 @@ export default function ForgotPasswordPage() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-10">
       <div className="mb-8 flex flex-col items-center gap-3">
-        <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/20">
-          <ShieldCheck className="h-8 w-8 text-primary" />
-        </div>
+        <img src="/favicon.svg" alt="" className="h-16 w-16 rounded-2xl" />
         <h1 className="text-2xl font-extrabold">Jotter</h1>
       </div>
 

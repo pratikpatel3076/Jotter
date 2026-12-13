@@ -18,7 +18,8 @@ import ForgotPasswordPage from '@/pages/auth/ForgotPasswordPage'
 import ResetPasswordPage from '@/pages/auth/ResetPasswordPage'
 
 // App pages
-import DashboardPage from '@/pages/DashboardPage'
+import HomePage from '@/pages/HomePage'
+import MorePage from '@/pages/more/MorePage'
 import NoteEditorPage from '@/pages/notes/NoteEditorPage'
 import NotebooksPage from '@/pages/notebooks/NotebooksPage'
 import TagsPage from '@/pages/tags/TagsPage'
@@ -56,7 +57,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
       <div className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
         <div className="w-full max-w-lg rounded-lg border border-border bg-card p-6 shadow-sm">
           <p className="text-sm font-medium text-muted-foreground">Jotter could not open this page</p>
-          <h1 className="mt-2 text-2xl font-semibold">Dashboard error</h1>
+          <h1 className="mt-2 text-2xl font-semibold">Something went wrong</h1>
           <p className="mt-3 rounded-md bg-muted p-3 font-mono text-sm text-muted-foreground">
             {this.state.error.message}
           </p>
@@ -121,7 +122,8 @@ export default function App() {
 
             <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
               <Route index element={<Navigate to="/dashboard" replace />} />
-              <Route path="/dashboard" element={<DashboardPage />} />
+              <Route path="/dashboard" element={<HomePage />} />
+              <Route path="/more" element={<MorePage />} />
               <Route path="/notes/:id" element={<NoteEditorPage />} />
               <Route path="/notebooks" element={<NotebooksPage />} />
               <Route path="/tags" element={<TagsPage />} />

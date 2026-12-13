@@ -193,14 +193,14 @@ export function DrawingCanvas({ content, onChange, readOnly = false }: Props) {
           {/* Tools */}
           <button
             onClick={() => setTool('pen')}
-            className={cn('flex h-8 w-8 items-center justify-center rounded-lg transition-colors', tool === 'pen' ? 'bg-primary text-white' : 'text-muted-foreground hover:bg-surface-3')}
+            className={cn('flex h-8 w-8 items-center justify-center rounded-lg transition-colors', tool === 'pen' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-surface-3')}
             title="Pen"
           >
             <Pen className="h-4 w-4" />
           </button>
           <button
             onClick={() => setTool('eraser')}
-            className={cn('flex h-8 w-8 items-center justify-center rounded-lg transition-colors', tool === 'eraser' ? 'bg-primary text-white' : 'text-muted-foreground hover:bg-surface-3')}
+            className={cn('flex h-8 w-8 items-center justify-center rounded-lg transition-colors', tool === 'eraser' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-surface-3')}
             title="Eraser"
           >
             <Eraser className="h-4 w-4" />
