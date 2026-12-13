@@ -1,5 +1,6 @@
 import { Outlet } from 'react-router-dom'
-import { BottomNav } from './BottomNav'
+import { Rail } from './Rail'
+import { PhoneBar } from './PhoneBar'
 import { OfflineBanner } from './OfflineBanner'
 import { Toaster } from '@/components/ui/toast'
 import { AutoSync } from '@/components/sync/AutoSync'
@@ -10,16 +11,15 @@ export function AppLayout() {
     <div className="relative flex min-h-screen flex-col bg-background">
       <AutoSync />
       <AppChromeEnhancements />
+      <Rail />
       <OfflineBanner />
-      <main className="flex-1 pb-20 pt-safe lg:pl-64">
+      <main className="flex-1 pt-safe lg:pl-[76px]">
+        <PhoneBar />
         <Outlet />
       </main>
-      <div className="lg:hidden">
-        <BottomNav />
-      </div>
       <Toaster
         position={typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches ? 'bottom-center' : 'top-center'}
-        mobileOffset={16}
+        mobileOffset={{ bottom: 88, left: 16, right: 16 }}
         toastOptions={{
           style: {
             background: 'var(--color-surface-1)',

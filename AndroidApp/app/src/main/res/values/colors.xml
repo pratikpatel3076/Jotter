@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="black">#FF000000</color>
-    <color name="white">#FFFFFFFF</color>
+    <color name="page">#FF17191E</color>
+    <color name="card">#FF22252D</color>
+    <color name="raised">#FF2C303A</color>
+    <color name="ink">#FFECEEF2</color>
+    <color name="muted">#FFA9AFBC</color>
+    <color name="divider">#FF3A3F4B</color>
+    <color name="outline">#FF7B8292</color>
+    <color name="accent">#FFE2B04A</color>
+    <color name="on_accent">#FF1D1705</color>
+    <color name="notebook_amber">#FFE2B04A</color>
+    <color name="notebook_blue">#FF8AB4F8</color>
+    <color name="notebook_teal">#FF5FBFA5</color>
+    <color name="notebook_rose">#FFE8999B</color>
 </resources>

@@ -153,7 +153,7 @@ export default function SearchPage() {
                       onClick={() => setTypeFilter(typeFilter === type ? null : type)}
                       className={cn(
                         'rounded-full px-3 py-1 text-xs font-medium transition-colors',
-                        typeFilter === type ? 'bg-primary text-white' : 'bg-surface-2 text-muted-foreground hover:text-foreground',
+                        typeFilter === type ? 'bg-primary text-primary-foreground' : 'bg-surface-2 text-muted-foreground hover:text-foreground',
                       )}
                     >
                       {label}
@@ -171,7 +171,7 @@ export default function SearchPage() {
                         onClick={() => setTagFilter(tagFilter === tag.id ? null : tag.id)}
                         className={cn(
                           'flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
-                          tagFilter === tag.id ? 'bg-primary text-white' : 'bg-surface-2 text-muted-foreground',
+                          tagFilter === tag.id ? 'bg-primary text-primary-foreground' : 'bg-surface-2 text-muted-foreground',
                         )}
                       >
                         <div className="h-2 w-2 rounded-full" style={{ background: tag.color ?? '#6366f1' }} />

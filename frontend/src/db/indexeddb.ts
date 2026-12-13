@@ -237,7 +237,10 @@ export async function addToSyncQueue(item: SyncQueueItem): Promise<void> {
 export async function getPendingSyncQueue(userId: string): Promise<SyncQueueItem[]> {
   const db = await getDB()
   const all = await db.getAllFromIndex('sync_queue', 'by_user', userId)
-  return all.filter((i) => i.status === 'pending' || i.status === 'processing')
+  // Ids are random, so sort: a restore must reach the server after the delete it undoes.
+  return all
+    .filter((i) => i.status === 'pending' || i.status === 'processing')
+    .sort((a, b) => a.created_at.localeCompare(b.created_at))
 }
 
 export async function updateSyncQueueItem(item: SyncQueueItem): Promise<void> {

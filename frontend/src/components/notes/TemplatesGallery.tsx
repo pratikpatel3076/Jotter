@@ -230,7 +230,7 @@ export function TemplatesGallery({ open, onClose, onSelect }: Props) {
               onClick={() => setActiveCategory(cat)}
               className={cn(
                 'flex-shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
-                activeCategory === cat ? 'bg-primary text-white' : 'bg-surface-2 text-muted-foreground hover:text-foreground',
+                activeCategory === cat ? 'bg-primary text-primary-foreground' : 'bg-surface-2 text-muted-foreground hover:text-foreground',
               )}
             >
               {cat}

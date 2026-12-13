@@ -5,11 +5,14 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
+import android.util.Base64
+import androidx.core.content.edit
 import java.security.KeyStore
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -19,12 +22,13 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenHelper(context, "jotter_native.db", null, 4) {
-    private val prefs: SharedPreferences = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences = context.getSharedPreferences(CRYPTO_PREFS, Context.MODE_PRIVATE)
     companion object {
         const val DEFAULT_NOTEBOOK_ID = "default"
         private const val ALGORITHM = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH = 128
         private const val SALT_KEY = "enc_salt"
+        private const val CRYPTO_PREFS = "jotter_crypto"
         private const val USER_PASSWORD_KEY = "user_password_enc"
         private const val USER_PASSWORD_IV_KEY = "user_password_iv"
         private const val KEYSTORE_KEY_ALIAS = "jotter_db_key"
@@ -36,46 +40,95 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
             keyStore.getEntry(KEYSTORE_KEY_ALIAS, null)?.let {
                 return (it as KeyStore.SecretKeyEntry).secretKey
             }
-            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            kg.init(
-                KeyGenParameterSpec.Builder(
-                    KEYSTORE_KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setKeySize(256)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setIsStrongBoxBacked(true)
-                    .build()
+            // Prefer StrongBox (a dedicated security chip, Android 9+), but many devices and all
+            // emulators lack one: fall back to the regular hardware-backed Android Keystore.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    return generateKeystoreKey(strongBox = true)
+                } catch (_: StrongBoxUnavailableException) {
+                    // No StrongBox on this device.
+                }
+            }
+            return generateKeystoreKey(strongBox = false)
+        }
+
+        private fun generateKeystoreKey(strongBox: Boolean): javax.crypto.SecretKey {
+            val builder = KeyGenParameterSpec.Builder(
+                KEYSTORE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                builder.setIsStrongBoxBacked(true)
+            }
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            kg.init(builder.build())
             return kg.generateKey()
         }
 
-        fun getUserPassword(context: Context): String {
-            val prefs = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
-            val encrypted = prefs.getString(USER_PASSWORD_KEY, null) ?: return ""
-            val ivStr = prefs.getString(USER_PASSWORD_IV_KEY, null) ?: return ""
-            return try {
-                val keystoreKey = getOrCreateKeystoreKey()
-                val iv = Base64.decode(ivStr, Base64.DEFAULT)
-                val cipher = Cipher.getInstance(ALGORITHM)
-                cipher.init(Cipher.DECRYPT_MODE, keystoreKey, GCMParameterSpec(GCM_TAG_LENGTH, iv))
-                String(cipher.doFinal(Base64.decode(encrypted, Base64.DEFAULT)), Charsets.UTF_8)
-            } catch (_: Exception) {
-                ""
+        private fun cryptoPrefs(context: Context): SharedPreferences =
+            context.getSharedPreferences(CRYPTO_PREFS, Context.MODE_PRIVATE)
+
+        fun getUserPassword(context: Context): String =
+            openSecret(cryptoPrefs(context), USER_PASSWORD_KEY, USER_PASSWORD_IV_KEY)
+                ?.toString(Charsets.UTF_8)
+                .orEmpty()
+
+        /**
+         * Returns the secret that note encryption keys are derived from. No password screen
+         * exists yet, so on first launch a random 256-bit secret is generated and stored,
+         * itself encrypted by the Android Keystore key above.
+         * If a stored secret can no longer be decrypted (for example the Keystore key was
+         * wiped), a new one is generated: notes saved under the old secret stay unreadable,
+         * but the app keeps working instead of crashing on every save.
+         */
+        fun getOrCreateUserPassword(context: Context): String {
+            val existing = getUserPassword(context)
+            if (existing.isNotEmpty()) return existing
+            val secret = Base64.encodeToString(
+                ByteArray(32).also { SecureRandom().nextBytes(it) },
+                Base64.NO_WRAP
+            )
+            setUserPassword(context, secret)
+            return secret
+        }
+
+        fun setUserPassword(context: Context, password: String) =
+            sealSecret(cryptoPrefs(context), USER_PASSWORD_KEY, password.toByteArray(Charsets.UTF_8), USER_PASSWORD_IV_KEY)
+
+        /**
+         * Stores [value] in [prefs] encrypted with the Android Keystore key; null removes it.
+         * The IV goes under [ivName] (by default "<name>_iv").
+         */
+        fun sealSecret(prefs: SharedPreferences, name: String, value: ByteArray?, ivName: String = "${name}_iv") {
+            if (value == null) {
+                prefs.edit { remove(name).remove(ivName) }
+                return
+            }
+            val cipher = Cipher.getInstance(ALGORITHM)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
+            val sealed = cipher.doFinal(value)
+            prefs.edit {
+                putString(name, Base64.encodeToString(sealed, Base64.NO_WRAP))
+                putString(ivName, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             }
         }
 
-        fun setUserPassword(context: Context, password: String) {
-            val prefs = context.getSharedPreferences("jotter_crypto", Context.MODE_PRIVATE)
-            val keystoreKey = getOrCreateKeystoreKey()
-            val cipher = Cipher.getInstance(ALGORITHM)
-            cipher.init(Cipher.ENCRYPT_MODE, keystoreKey)
-            val encrypted = cipher.doFinal(password.toByteArray(Charsets.UTF_8))
-            prefs.edit()
-                .putString(USER_PASSWORD_KEY, Base64.encodeToString(encrypted, Base64.DEFAULT))
-                .putString(USER_PASSWORD_IV_KEY, Base64.encodeToString(cipher.iv, Base64.DEFAULT))
-                .apply()
+        /** Reads a value stored with [sealSecret], or null if missing or unreadable. */
+        fun openSecret(prefs: SharedPreferences, name: String, ivName: String = "${name}_iv"): ByteArray? {
+            val data = prefs.getString(name, null) ?: return null
+            val iv = prefs.getString(ivName, null) ?: return null
+            return try {
+                // Base64.decode skips line breaks, so values written with Base64.DEFAULT
+                // by older builds still decode.
+                val cipher = Cipher.getInstance(ALGORITHM)
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), GCMParameterSpec(GCM_TAG_LENGTH, Base64.decode(iv, Base64.NO_WRAP)))
+                cipher.doFinal(Base64.decode(data, Base64.NO_WRAP))
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -339,15 +392,29 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
         val existing = prefs.getString(SALT_KEY, null)
         if (existing != null) return Base64.decode(existing, Base64.DEFAULT)
         val salt = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        prefs.edit().putString(SALT_KEY, Base64.encodeToString(salt, Base64.DEFAULT)).apply()
+        prefs.edit { putString(SALT_KEY, Base64.encodeToString(salt, Base64.DEFAULT)) }
         return salt
     }
 
+    /** The PBKDF2 result for the current password; the salt never changes once created. */
+    @Volatile
+    private var cachedKey: Pair<String, SecretKeySpec>? = null
+
+    /**
+     * PBKDF2 with 310k iterations takes hundreds of milliseconds, so it runs once per
+     * password and is reused: deriving it per encrypt/decrypt froze the note list (ANR).
+     */
     private fun deriveKey(password: String): SecretKeySpec {
+        cachedKey?.let { (cachedPassword, key) -> if (cachedPassword == password) return key }
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val spec = PBEKeySpec(password.toCharArray(), getOrCreateSalt(), PBKDF2_ITERATIONS, KEY_LENGTH)
-        val secret = factory.generateSecret(spec)
-        return SecretKeySpec(secret.encoded, "AES")
+        val key = try {
+            SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+        } finally {
+            spec.clearPassword()
+        }
+        cachedKey = password to key
+        return key
     }
 
     private fun encryptText(plaintext: String, password: String): String {
@@ -741,6 +808,45 @@ class JotterDb(context: Context, private val userPassword: String) : SQLiteOpenH
                 ))
             }
         }
+    }
+
+    /** Notes with an operation in [status], oldest change first. */
+    fun queuedNoteIds(status: String): List<String> = readableDatabase.rawQuery(
+        "SELECT entity_id FROM sync_ops WHERE entity_type = 'note' AND status = ? GROUP BY entity_id ORDER BY MIN(created_at)",
+        arrayOf(status)
+    ).use { buildList { while (it.moveToNext()) add(it.getString(0)) } }
+
+    /** Settles a note's operations up to [upTo]; later edits stay queued. */
+    fun markNoteOps(noteId: String, status: String, error: String?, upTo: Long) {
+        writableDatabase.update("sync_ops", ContentValues().apply {
+            put("status", status)
+            put("error", error)
+        }, "entity_type = 'note' AND entity_id = ? AND status != 'synced' AND created_at <= ?", arrayOf(noteId, upTo.toString()))
+    }
+
+    fun restoreNote(id: String) {
+        writableDatabase.update("notes", ContentValues().apply {
+            put("is_deleted", 0)
+            put("sync_status", "pending_update")
+            put("updated_at", System.currentTimeMillis())
+        }, "id=?", arrayOf(id))
+        addSyncOperation("note", id, "update")
+    }
+
+    /** Removes a note that was opened and left untouched, without queuing anything. */
+    fun discardIfEmpty(id: String, initialTitle: String, initialContent: String): Boolean {
+        val note = getNote(id) ?: return false
+        val untouched = (note.content.isBlank() || note.content == initialContent) && note.title == initialTitle &&
+            listAttachments(id).isEmpty() && listTasks(id).isEmpty() && listCalendarLinks(id).isEmpty() &&
+            listComments(id).isEmpty() && listShares(id).isEmpty()
+        // Once a copy may be on the server, only a normal delete can remove it.
+        val sent = readableDatabase.rawQuery(
+            "SELECT 1 FROM sync_ops WHERE entity_id = ? AND status = 'synced'", arrayOf(id)
+        ).use { it.moveToFirst() }
+        if (!untouched || sent) return false
+        writableDatabase.delete("sync_ops", "entity_id = ?", arrayOf(id))
+        writableDatabase.delete("notes", "id = ?", arrayOf(id))
+        return true
     }
 
     fun markSyncOperation(id: String, status: String, error: String? = null) {

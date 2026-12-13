@@ -131,14 +131,14 @@ export default function TasksPage() {
             <div className="flex rounded-lg border border-border/60 bg-surface-2 overflow-hidden">
               <button
                 onClick={() => setPageView('list')}
-                className={cn('flex h-8 w-8 items-center justify-center transition-colors', pageView === 'list' ? 'bg-primary text-white' : 'text-muted-foreground hover:text-foreground')}
+                className={cn('flex h-8 w-8 items-center justify-center transition-colors', pageView === 'list' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground')}
                 title="List view"
               >
                 <ListTodo className="h-4 w-4" />
               </button>
               <button
                 onClick={() => setPageView('calendar')}
-                className={cn('flex h-8 w-8 items-center justify-center transition-colors', pageView === 'calendar' ? 'bg-primary text-white' : 'text-muted-foreground hover:text-foreground')}
+                className={cn('flex h-8 w-8 items-center justify-center transition-colors', pageView === 'calendar' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground')}
                 title="Calendar view"
               >
                 <Calendar className="h-4 w-4" />
@@ -279,7 +279,7 @@ function TaskRow({
         )}
       >
         {isDone && (
-          <svg viewBox="0 0 12 12" className="h-3 w-3 text-white">
+          <svg viewBox="0 0 12 12" className="h-3 w-3 text-primary-foreground">
             <polyline points="1,6 5,10 11,2" stroke="currentColor" strokeWidth="2.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         )}

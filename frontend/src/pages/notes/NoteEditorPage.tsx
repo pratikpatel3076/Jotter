@@ -1,627 +1,519 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
-import { useParams, useSearchParams, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
-  ArrowLeft, MoreVertical, Pin, Star, Archive, Trash2,
-  Palette, Save, Check, Clock, LayoutTemplate, Download,
-  FileJson, FileText, FileType, FileCode,
-  Share2, FolderInput, Tags, Info, Link2, Paperclip, ListChecks, History, ShieldCheck,
+  Archive, ArrowLeft, Check, Download, FileCode, FileJson, FileText, LayoutTemplate,
+  MoreVertical, Pin, Plus, Save, Star, Trash2,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { useNotes } from '@/hooks/useNotes'
 import { useNotesStore } from '@/stores/notesStore'
 import { RichTextEditor } from '@/components/editor/RichTextEditor'
 import { ChecklistEditor } from '@/components/editor/ChecklistEditor'
-import { PDFViewer } from '@/components/editor/PDFViewer'
 import { DrawingCanvas } from '@/components/editor/DrawingCanvas'
 import { AttachmentPanel } from '@/components/editor/AttachmentPanel'
 import { VersionHistory } from '@/components/notes/VersionHistory'
 import { TemplatesGallery } from '@/components/notes/TemplatesGallery'
+import type { NoteTemplate } from '@/components/notes/TemplatesGallery'
 import { NoteTasksPanel } from '@/components/notes/NoteTasksPanel'
 import { ShareNoteDialog } from '@/components/notes/ShareNoteDialog'
-import type { NoteTemplate } from '@/components/notes/TemplatesGallery'
+import { AddSheet, type AddAction } from '@/components/notes/AddSheet'
 import { Button } from '@/components/ui/button'
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
-  DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { cn, NOTE_COLORS, NOTE_TYPE_LABELS } from '@/lib/utils'
+import { cn, NOTE_COLORS } from '@/lib/utils'
+import { checklistItems, notebookColor } from '@/lib/compose'
+import { exportAsHTML, exportAsJSON, exportAsMarkdown, exportAsPDF } from '@/lib/exportNote'
+import { createAttachment } from '@/db/vault'
+import { createNoteVersion, getTasksByNote } from '@/db/tasksdb'
+import { extractSearchText } from '@/lib/attachmentProcessing'
 import type { Note, NoteType } from '@/types'
-import { toast } from 'sonner'
-import { exportAsJSON, exportAsHTML, exportAsPDF, exportAsMarkdown } from '@/lib/exportNote'
-import { createNoteVersion } from '@/db/tasksdb'
+import type { NoteVersion } from '@/types/tasks'
 
 const AUTO_SAVE_MS = 1500
+
+interface Draft {
+  title: string
+  content: string
+  color: string | null
+  notebookId: string | null
+  categories: string
+}
 
 function parseCategories(value: string): string[] {
   return Array.from(new Set(value.split(',').map((item) => item.trim()).filter(Boolean))).slice(0, 12)
 }
 
+function countWords(content: string): number {
+  if (content.startsWith('data:')) return 0
+  const items = checklistItems(content)
+  const text = items ? items.map((item) => item.text).join(' ') : content.replace(/<[^>]*>/g, ' ')
+  return text.trim().split(/\s+/).filter(Boolean).length
+}
+
 export default function NoteEditorPage() {
+  // A new editor for each visit, so one note's text never carries into another.
+  const { key } = useLocation()
+  return <Editor key={key} />
+}
+
+function Editor() {
   const { id } = useParams<{ id: string }>()
-  const [searchParams] = useSearchParams()
+  const [params] = useSearchParams()
   const navigate = useNavigate()
   const isNew = id === 'new'
-  const noteType = (searchParams.get('type') ?? 'rich') as NoteType
 
-  const { createNote, updateNote, deleteNote, pinNote, favoriteNote, archiveNote, getNoteById } = useNotes()
-  const { notebooks, tags } = useNotesStore()
+  const { createNote, updateNote, deleteNote, pinNote, favoriteNote, archiveNote, unarchiveNote, getNoteById } = useNotes()
+  const { notebooks } = useNotesStore()
 
+  const [doc, setDocState] = useState<Draft>({
+    title: '', content: '', color: null, notebookId: params.get('notebook'), categories: '',
+  })
   const [note, setNote] = useState<Note | null>(null)
-  const [title, setTitle] = useState('')
-  const [content, setContent] = useState('')
-  const [color, setColor] = useState<string | null>(null)
-  const [notebookId, setNotebookId] = useState<string | null>(searchParams.get('notebook') ?? null)
-  const [categoriesText, setCategoriesText] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const [showColorPicker, setShowColorPicker] = useState(false)
-  const [currentNoteId, setCurrentNoteId] = useState<string | null>(null)
-  const [showVersionHistory, setShowVersionHistory] = useState(false)
-  const [showTemplates, setShowTemplates] = useState(false)
+  const [noteId, setNoteId] = useState<string | null>(isNew ? null : id ?? null)
+  const [loaded, setLoaded] = useState(isNew)
+  const [revision, setRevision] = useState(0)
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved'>('idle')
+  const [attachmentsRevision, setAttachmentsRevision] = useState(0)
+  const [showTasks, setShowTasks] = useState(false)
+  const [showAdd, setShowAdd] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
   const [showShare, setShowShare] = useState(false)
+  const [showTemplates, setShowTemplates] = useState(params.get('templates') === '1')
   const [keyboardInset, setKeyboardInset] = useState(0)
-  const [headerScrolled, setHeaderScrolled] = useState(false)
 
-  const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const isDirty = useRef(false)
-  const titleInputRef = useRef<HTMLInputElement>(null)
+  const noteType = note?.note_type ?? ((params.get('type') ?? 'rich') as NoteType)
+  const docRef = useRef(doc)
+  const idRef = useRef(noteId)
+  const dirty = useRef(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const queue = useRef<Promise<string | null>>(Promise.resolve(null))
+  const fileInput = useRef<HTMLInputElement>(null)
 
-  // Load existing note
-  useEffect(() => {
-    if (!isNew && id) {
-      getNoteById(id).then((n) => {
-        if (n) {
-          setNote(n)
-          setTitle(n.title)
-          setContent(n.content)
-          setColor(n.color)
-          setNotebookId(n.notebook_id)
-          setCategoriesText(n.category_names.join(', '))
-          setCurrentNoteId(n.id)
+  function setDoc(patch: Partial<Draft>) {
+    docRef.current = { ...docRef.current, ...patch }
+    setDocState(docRef.current)
+  }
+
+  /**
+   * Writes the latest text. Reads from refs, so it never saves a stale copy, and runs
+   * one save after another, so a new note is only created once.
+   */
+  const persist = useCallback((force = false): Promise<string | null> => {
+    if (timer.current) clearTimeout(timer.current)
+    if (!dirty.current && !force) return queue.current.then(() => idRef.current)
+    dirty.current = false
+    const snapshot = docRef.current
+    queue.current = queue.current.then(async () => {
+      setStatus('saving')
+      try {
+        const fields = {
+          title: snapshot.title,
+          content: snapshot.content,
+          color: snapshot.color,
+          notebook_id: snapshot.notebookId,
+          category_names: parseCategories(snapshot.categories),
         }
-      })
-    }
-  }, [id, isNew, getNoteById])
+        if (idRef.current) {
+          const updated = await updateNote(idRef.current, fields)
+          setNote((current) => ({ ...updated, attachments: current?.attachments }))
+          await createNoteVersion(idRef.current, snapshot.title, snapshot.content)
+        } else {
+          const created = await createNote({ ...fields, note_type: noteType })
+          idRef.current = created.id
+          setNoteId(created.id)
+          setNote(created)
+          // Change the address without reloading the editor.
+          window.history.replaceState(window.history.state, '', `/notes/${created.id}`)
+        }
+        setStatus('saved')
+      } catch {
+        dirty.current = true
+        setStatus('idle')
+        toast.error('Could not save the note')
+      }
+      return idRef.current
+    })
+    return queue.current
+  }, [createNote, updateNote, noteType])
 
-  useEffect(() => {
-    if (!isNew) return
-    const timer = window.setTimeout(() => titleInputRef.current?.focus(), 80)
-    return () => window.clearTimeout(timer)
-  }, [isNew])
+  function change(patch: Partial<Draft>) {
+    setDoc(patch)
+    dirty.current = true
+    setStatus('idle')
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(() => void persistRef.current(), AUTO_SAVE_MS)
+  }
 
+  const persistRef = useRef(persist)
   useEffect(() => {
-    function onScroll() {
-      setHeaderScrolled(window.scrollY > 10)
+    persistRef.current = persist
+  }, [persist])
+
+  // Save when the tab is hidden and when leaving the editor.
+  useEffect(() => {
+    function onHidden() {
+      if (document.visibilityState === 'hidden') void persistRef.current()
     }
-    onScroll()
-    window.addEventListener('scroll', onScroll, { passive: true })
-    return () => window.removeEventListener('scroll', onScroll)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      void persistRef.current()
+    }
   }, [])
 
-  const save = useCallback(async () => {
-    if (!isDirty.current) return
-    isDirty.current = false
-    setSaving(true)
-    try {
-      if (currentNoteId) {
-        await updateNote(currentNoteId, { title, content, color, notebook_id: notebookId, category_names: parseCategories(categoriesText) })
-        // Save version snapshot
-        await createNoteVersion(currentNoteId, title, content)
-      } else {
-        const newNote = await createNote({ title, content, note_type: noteType, color, notebook_id: notebookId, category_names: parseCategories(categoriesText) })
-        setCurrentNoteId(newNote.id)
-        setNote(newNote)
-        // Update URL without push
-        window.history.replaceState({}, '', `/notes/${newNote.id}`)
-      }
-      setSaved(true)
-      setTimeout(() => setSaved(false), 2000)
-    } catch (e) {
-      toast.error('Failed to save note')
-    } finally {
-      setSaving(false)
-    }
-  }, [currentNoteId, title, content, color, notebookId, categoriesText, noteType, createNote, updateNote])
-
-  function scheduleAutoSave() {
-    isDirty.current = true
-    setSaved(false)
-    if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
-    autoSaveTimer.current = setTimeout(save, AUTO_SAVE_MS)
-  }
-
-  function handleTitleChange(e: React.ChangeEvent<HTMLInputElement>) {
-    setTitle(e.target.value)
-    scheduleAutoSave()
-  }
-
-  function handleContentChange(html: string, _text: string) {
-    setContent(html)
-    scheduleAutoSave()
-  }
-
-  function handleChecklistChange(raw: string) {
-    setContent(raw)
-    scheduleAutoSave()
-  }
-
-  async function handleColorChange(c: string | null) {
-    setColor(c)
-    setShowColorPicker(false)
-    if (currentNoteId) {
-      await updateNote(currentNoteId, { color: c })
-    }
-  }
-
-  async function handleMoveNotebook(nextNotebookId: string | null) {
-    setNotebookId(nextNotebookId)
-    if (currentNoteId) {
-      const updated = await updateNote(currentNoteId, { notebook_id: nextNotebookId })
-      setNote(updated)
-    } else {
-      isDirty.current = true
-    }
-  }
-
-  function handleCategoriesChange(e: React.ChangeEvent<HTMLInputElement>) {
-    setCategoriesText(e.target.value)
-    scheduleAutoSave()
-  }
-
-  async function handleDelete() {
-    if (!currentNoteId) { navigate(-1); return }
-    await deleteNote(currentNoteId)
-    navigate('/dashboard')
-  }
-
-  async function handleArchive() {
-    if (!currentNoteId) return
-    await archiveNote(currentNoteId, true)
-    navigate('/dashboard')
-  }
-
-  async function handlePin() {
-    if (!currentNoteId || !note) return
-    await pinNote(currentNoteId, !note.is_pinned)
-    setNote((n) => n ? { ...n, is_pinned: !n.is_pinned } : n)
-  }
-
-  async function handleFavorite() {
-    if (!currentNoteId || !note) return
-    await favoriteNote(currentNoteId, !note.is_favorite)
-    setNote((n) => n ? { ...n, is_favorite: !n.is_favorite } : n)
-  }
-
-  function handleTemplateSelect(template: NoteTemplate) {
-    setTitle(template.title.replace('{Date}', new Date().toLocaleDateString()))
-    setContent(template.content)
-    isDirty.current = true
-    scheduleAutoSave()
-  }
-
-  function handleRestoreVersion(version: import('@/types/tasks').NoteVersion) {
-    setTitle(version.title)
-    setContent(version.content)
-    isDirty.current = true
-    scheduleAutoSave()
-    toast.success('Version restored')
-  }
-
-  // Save on unmount
   useEffect(() => {
-    return () => {
-      if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
-      if (isDirty.current) save()
-    }
-  }, [save])
+    if (isNew || !id) return
+    getNoteById(id)
+      .then((found) => {
+        if (!found) {
+          toast.error('That note does not exist on this device')
+          navigate('/dashboard', { replace: true })
+          return
+        }
+        setNote(found)
+        setDoc({
+          title: found.title,
+          content: found.content,
+          color: found.color,
+          notebookId: found.notebook_id,
+          categories: found.category_names.join(', '),
+        })
+        setLoaded(true)
+      })
+      .catch(() => toast.error('Could not open the note'))
+    getTasksByNote(id).then((tasks) => setShowTasks(tasks.length > 0)).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
 
   useEffect(() => {
     const viewport = window.visualViewport
     if (!viewport) return
-    const visualViewport = viewport
-
-    function updateKeyboardInset() {
-      const inset = Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop)
-      setKeyboardInset(inset)
-      if (inset > 80) {
-        window.setTimeout(() => {
-          const active = document.activeElement
-          if (active instanceof HTMLElement) {
-            active.scrollIntoView({ block: 'center', behavior: 'smooth' })
-          }
-        }, 80)
-      }
+    function update() {
+      setKeyboardInset(Math.max(0, window.innerHeight - viewport!.height - viewport!.offsetTop))
     }
-
-    visualViewport.addEventListener('resize', updateKeyboardInset)
-    visualViewport.addEventListener('scroll', updateKeyboardInset)
-    document.addEventListener('focusin', updateKeyboardInset)
-    updateKeyboardInset()
-
+    viewport.addEventListener('resize', update)
+    viewport.addEventListener('scroll', update)
     return () => {
-      visualViewport.removeEventListener('resize', updateKeyboardInset)
-      visualViewport.removeEventListener('scroll', updateKeyboardInset)
-      document.removeEventListener('focusin', updateKeyboardInset)
+      viewport.removeEventListener('resize', update)
+      viewport.removeEventListener('scroll', update)
     }
   }, [])
 
-  const activeColor = NOTE_COLORS.find((c) => c.value === color)
-  const categoryChips = parseCategories(categoriesText)
-  const currentNotebook = notebooks.find((notebook) => notebook.id === notebookId)
-  const wordCount = content.replace(/<[^>]*>/g, ' ').trim().split(/\s+/).filter(Boolean).length
-  const charCount = content.replace(/<[^>]*>/g, '').length
-  const linkedNotes = (content.match(/data-note-id=/g) ?? []).length
+  async function attach(files: File[]) {
+    if (!files.length) return
+    const target = await persist(!idRef.current)
+    if (!target) return
+    try {
+      for (const file of files) {
+        let searchText = ''
+        try {
+          searchText = await extractSearchText(file)
+        } catch {
+          toast.warning(`Attached ${file.name}, but its text could not be read`)
+        }
+        await createAttachment({ note_id: target, file, search_text: searchText })
+      }
+      setAttachmentsRevision((value) => value + 1)
+      toast.success(files.length === 1 ? 'Attachment added' : `${files.length} attachments added`)
+    } catch {
+      toast.error('Could not attach the file')
+    }
+  }
+
+  function pickFiles(accept: string) {
+    if (!fileInput.current) return
+    fileInput.current.accept = accept
+    fileInput.current.click()
+  }
+
+  async function handleAdd(action: AddAction) {
+    if (action === 'photo') return pickFiles('image/*')
+    if (action === 'file') return pickFiles('')
+    if (action === 'audio') return pickFiles('audio/*')
+    // Tasks, sharing and history belong to a saved note.
+    if (!(await persist(!idRef.current))) return
+    if (action === 'task') setShowTasks(true)
+    if (action === 'share') setShowShare(true)
+    if (action === 'history') setShowHistory(true)
+  }
+
+  async function handleColor(color: string | null) {
+    change({ color })
+    await persist()
+  }
+
+  async function handleDelete() {
+    if (timer.current) clearTimeout(timer.current)
+    // Nothing may save after the delete, or the note would be uploaded again.
+    dirty.current = false
+    await queue.current
+    if (idRef.current) await deleteNote(idRef.current)
+    navigate('/dashboard')
+  }
+
+  async function handleArchive() {
+    const target = await persist()
+    if (!target) return
+    if (note?.is_archived) await unarchiveNote(target)
+    else await archiveNote(target, true)
+    navigate('/dashboard')
+  }
+
+  async function handlePin() {
+    const target = await persist(!idRef.current)
+    if (!target) return
+    const pinned = !note?.is_pinned
+    await pinNote(target, pinned)
+    setNote((current) => (current ? { ...current, is_pinned: pinned } : current))
+  }
+
+  async function handleFavorite() {
+    const target = await persist(!idRef.current)
+    if (!target) return
+    const favorite = !note?.is_favorite
+    await favoriteNote(target, favorite)
+    setNote((current) => (current ? { ...current, is_favorite: favorite } : current))
+  }
+
+  function replaceText(title: string, content: string) {
+    change({ title, content })
+    // The editors keep their own state, so rebuild them.
+    setRevision((value) => value + 1)
+  }
+
+  const notebook = notebooks.find((item) => item.id === doc.notebookId)
+  const words = countWords(doc.content)
+  const attachmentCount = note?.attachments?.length ?? 0
+  const exportable: Note | null = note ? { ...note, title: doc.title, content: doc.content } : null
+  const empty = !doc.title.trim() && !doc.content.trim()
 
   return (
-    <div className={cn('min-h-screen', activeColor?.bg ?? 'bg-background')}>
-      {/* Toolbar */}
-      <div
-        className={cn(
-          'sticky top-0 z-30 flex items-center gap-2 border-b border-border/40 bg-background/90 px-4 py-2.5 transition-[backdrop-filter,box-shadow] duration-300',
-          headerScrolled ? 'backdrop-blur-md shadow-sm shadow-black/10' : 'backdrop-blur-0',
-        )}
-      >
-        <Button variant="ghost" size="icon" onClick={() => navigate(-1)} className="-ml-2 h-12 w-12">
-          <ArrowLeft className="h-4 w-4" />
+    <div
+      className="min-h-screen"
+      style={doc.color ? { background: `color-mix(in srgb, ${doc.color} 10%, var(--color-background))` } : undefined}
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={(event) => {
+        event.preventDefault()
+        void attach(Array.from(event.dataTransfer.files))
+      }}
+    >
+      <div className="sticky top-0 z-30 flex items-center gap-1 bg-background/95 px-2 py-2 backdrop-blur-md lg:px-4">
+        <button
+          onClick={() => navigate('/dashboard')}
+          className="flex h-11 min-w-11 items-center justify-center gap-2 rounded-[10px] px-2 text-sm text-muted-foreground hover:bg-surface-2 hover:text-foreground"
+          aria-label="All notes"
+        >
+          <ArrowLeft className="h-5 w-5" />
+          <span className="hidden sm:inline">All notes</span>
+        </button>
+
+        <label className="flex h-11 min-w-0 items-center gap-2 rounded-lg border border-outline px-3 text-sm focus-within:border-primary focus-within:ring-1 focus-within:ring-primary">
+          <span
+            className="h-2.5 w-2.5 flex-shrink-0 rounded-[3px]"
+            style={{ background: notebook ? notebookColor(notebook) : 'var(--color-outline)' }}
+            aria-hidden="true"
+          />
+          <select
+            value={doc.notebookId ?? ''}
+            onChange={(event) => {
+              change({ notebookId: event.target.value || null })
+              if (idRef.current) void persist()
+            }}
+            className="min-w-0 max-w-40 truncate bg-transparent text-foreground outline-none [&>option]:bg-surface-1"
+            aria-label="Notebook"
+          >
+            <option value="">No notebook</option>
+            {notebooks.filter((item) => !item.is_deleted).map((item) => (
+              <option key={item.id} value={item.id}>{item.title}</option>
+            ))}
+          </select>
+        </label>
+
+        <span role="status" className="ml-2 flex-1 truncate text-xs text-muted-foreground">
+          {status === 'saving' && 'Saving…'}
+          {status === 'saved' && <span className="inline-flex items-center gap-1"><Check className="h-3 w-3" /> Saved</span>}
+        </span>
+
+        <Button variant="outline" className="h-11 gap-1 px-3" onClick={() => setShowAdd(true)}>
+          <Plus className="h-4 w-4" /> Add
+        </Button>
+        <Button
+          variant="ghost"
+          className="h-11 w-11 p-0"
+          onClick={handlePin}
+          aria-label={note?.is_pinned ? 'Unpin' : 'Pin'}
+          aria-pressed={Boolean(note?.is_pinned)}
+        >
+          <Pin className={cn('h-5 w-5', note?.is_pinned && 'fill-primary text-primary')} />
         </Button>
 
-        <div className="flex-1 text-xs text-muted-foreground">
-          {saving ? (
-            <span className="flex items-center gap-1"><div className="h-2.5 w-2.5 animate-spin rounded-full border border-current border-t-transparent" /> Saving…</span>
-          ) : saved ? (
-            <span className="flex items-center gap-1 text-green-400 animate-save-bounce"><Check className="h-3 w-3" /> Saved</span>
-          ) : (
-            <span>{NOTE_TYPE_LABELS[noteType] ?? 'Note'}</span>
-          )}
-          <span className="ml-2 rounded-full border border-border/50 bg-surface-2 px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-            {wordCount}w / {charCount}c
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {/* Color picker */}
-          <div className="relative">
-            <Button variant="ghost" size="icon-sm" onClick={() => setShowColorPicker(!showColorPicker)} title="Change color">
-              <Palette className="h-4 w-4" />
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" className="h-11 w-11 p-0" aria-label="More actions">
+              <MoreVertical className="h-5 w-5" />
             </Button>
-            {showColorPicker && (
-              <div className="absolute right-0 top-full mt-1 z-50 rounded-xl border border-border/60 bg-surface-1 p-2 shadow-xl">
-                <div className="grid grid-cols-5 gap-1.5">
-                  {NOTE_COLORS.map((c) => (
-                    <button
-                      key={c.name}
-                      onClick={() => handleColorChange(c.value)}
-                      className={cn(
-                        'h-7 w-7 rounded-lg border-2 transition-all',
-                        color === c.value ? 'border-primary scale-110' : 'border-transparent hover:scale-105',
-                        c.value ? '' : 'bg-surface-3',
-                      )}
-                      style={c.value ? { background: c.value } : {}}
-                      title={c.name}
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <Button variant="ghost" size="icon-sm" onClick={save} title="Save">
-            <Save className="h-4 w-4" />
-          </Button>
-
-          {/* Templates (only for new notes) */}
-          {isNew && (
-            <Button variant="ghost" size="icon-sm" onClick={() => setShowTemplates(true)} title="Templates">
-              <LayoutTemplate className="h-4 w-4" />
-            </Button>
-          )}
-
-          {/* Version history (only for saved notes) */}
-          {currentNoteId && (
-            <Button variant="ghost" size="icon-sm" onClick={() => setShowVersionHistory(true)} title="Version history">
-              <Clock className="h-4 w-4" />
-            </Button>
-          )}
-
-          {currentNoteId && (
-            <Button variant="ghost" size="icon-sm" onClick={() => setShowShare(true)} title="Share">
-              <Share2 className="h-4 w-4" />
-            </Button>
-          )}
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon-sm">
-                <MoreVertical className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-48">
-              <DropdownMenuItem onClick={handlePin}>
-                <Pin className="h-4 w-4" /> {note?.is_pinned ? 'Unpin' : 'Pin'}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={handleFavorite}>
-                <Star className="h-4 w-4" /> {note?.is_favorite ? 'Unfavorite' : 'Favorite'}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => handleMoveNotebook(null)}>
-                <FolderInput className="h-4 w-4" /> Move to No Notebook
-              </DropdownMenuItem>
-              {notebooks.filter((notebook) => !notebook.is_deleted).map((notebook) => (
-                <DropdownMenuItem key={notebook.id} onClick={() => handleMoveNotebook(notebook.id)}>
-                  <FolderInput className="h-4 w-4" /> {notebook.title}
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="max-h-[70vh] w-56 overflow-y-auto">
+            <div className="grid grid-cols-5 gap-1 p-1">
+              {NOTE_COLORS.map((item) => (
+                <DropdownMenuItem
+                  key={item.name}
+                  onSelect={() => void handleColor(item.value)}
+                  aria-label={`${item.name} colour`}
+                  title={item.name}
+                  className="h-9 w-9 justify-center p-0"
+                >
+                  <span
+                    className={cn('h-6 w-6 rounded-md border-2', doc.color === item.value ? 'border-foreground' : 'border-outline')}
+                    style={{ background: item.value ?? 'transparent' }}
+                  />
                 </DropdownMenuItem>
               ))}
-              <DropdownMenuSeparator />
-              {/* Export */}
-              {note && (
-                <>
-                  <DropdownMenuItem onClick={() => exportAsJSON([note])}>
-                    <FileJson className="h-4 w-4" /> Export JSON
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => exportAsHTML(note)}>
-                    <FileCode className="h-4 w-4" /> Export HTML
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => exportAsMarkdown(note)}>
-                    <FileText className="h-4 w-4" /> Export Markdown
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => exportAsPDF(note)}>
-                    <Download className="h-4 w-4" /> Export PDF
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              )}
-              <DropdownMenuItem onClick={handleArchive}>
-                <Archive className="h-4 w-4" /> Archive
+            </div>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={handleFavorite}>
+              <Star className="h-4 w-4" /> {note?.is_favorite ? 'Unfavorite' : 'Favorite'}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => void persist(true)}>
+              <Save className="h-4 w-4" /> Save now
+            </DropdownMenuItem>
+            {(isNew || empty) && (
+              <DropdownMenuItem onClick={() => setShowTemplates(true)}>
+                <LayoutTemplate className="h-4 w-4" /> Templates
               </DropdownMenuItem>
-              <DropdownMenuItem destructive onClick={handleDelete}>
-                <Trash2 className="h-4 w-4" /> Move to Trash
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+            )}
+            {exportable && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => exportAsJSON([exportable])}>
+                  <FileJson className="h-4 w-4" /> Export JSON
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => exportAsHTML(exportable)}>
+                  <FileCode className="h-4 w-4" /> Export HTML
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => exportAsMarkdown(exportable)}>
+                  <FileText className="h-4 w-4" /> Export Markdown
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => exportAsPDF(exportable)}>
+                  <Download className="h-4 w-4" /> Export PDF
+                </DropdownMenuItem>
+              </>
+            )}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={handleArchive}>
+              <Archive className="h-4 w-4" /> {note?.is_archived ? 'Unarchive' : 'Archive'}
+            </DropdownMenuItem>
+            <DropdownMenuItem destructive onClick={handleDelete}>
+              <Trash2 className="h-4 w-4" /> Move to trash
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
 
-      {/* Editor */}
-      <div
-        className="mx-auto grid max-w-6xl gap-5 px-4 py-5 xl:grid-cols-[minmax(0,1fr)_280px]"
-        style={{ paddingBottom: keyboardInset ? keyboardInset + 32 : undefined }}
-      >
-        <div className="min-w-0">
-        {/* Title */}
+      <div className="mx-auto max-w-[720px] px-4 py-4" style={{ paddingBottom: keyboardInset ? keyboardInset + 32 : undefined }}>
         <input
-          ref={titleInputRef}
           type="text"
-          value={title}
+          value={doc.title}
           maxLength={120}
-          onChange={handleTitleChange}
-          placeholder="Note title..."
-          className="mb-4 w-full bg-transparent text-2xl font-bold text-foreground placeholder:text-muted-foreground/30 outline-none"
+          autoFocus={isNew}
+          onChange={(event) => change({ title: event.target.value })}
+          placeholder="Title"
+          aria-label="Title"
+          className="w-full bg-transparent text-2xl font-semibold text-foreground outline-none placeholder:text-muted-foreground"
         />
-        {title.length > 80 && (
-          <p className="-mt-3 mb-4 text-right font-mono text-[10px] text-muted-foreground/70">
-            {title.length}/120
-          </p>
-        )}
+        <p className="mt-1 text-xs text-muted-foreground">
+          {words === 1 ? '1 word' : `${words} words`}
+          {title120(doc.title)}
+        </p>
+        <input
+          value={doc.categories}
+          onChange={(event) => change({ categories: event.target.value })}
+          placeholder="Add categories, separated by commas"
+          aria-label="Categories"
+          className="mb-4 h-11 w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+        />
 
-        <div className="mb-4 grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-          <label className="flex items-center gap-2 rounded-xl border border-border/60 bg-surface-2 px-3 py-2 text-sm">
-            <FolderInput className="h-4 w-4 text-muted-foreground" />
-            <select
-              value={notebookId ?? ''}
-              onChange={(event) => handleMoveNotebook(event.target.value || null)}
-              className="min-w-0 flex-1 bg-transparent text-foreground outline-none"
-              title="Move to notebook"
-            >
-              <option value="">No notebook</option>
-              {notebooks.filter((notebook) => !notebook.is_deleted).map((notebook) => (
-                <option key={notebook.id} value={notebook.id}>{notebook.title}</option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-2 rounded-xl border border-border/60 bg-surface-2 px-3 py-2 text-sm">
-            <Tags className="h-4 w-4 text-muted-foreground" />
-            <input
-              value={categoriesText}
-              onChange={handleCategoriesChange}
-              placeholder="Categories: work, ideas"
-              className="min-w-0 flex-1 bg-transparent text-foreground placeholder:text-muted-foreground/50 outline-none"
-            />
-          </label>
-        </div>
+        {!loaded && <p role="status" className="py-10 text-center text-sm text-muted-foreground">Opening note…</p>}
 
-        {categoryChips.length > 0 && (
-          <div className="mb-4 flex flex-wrap gap-1.5">
-            {categoryChips.map((category) => (
-              <span key={category} className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-                <Tags className="h-3 w-3" />
-                {category}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Content by type */}
-        {(noteType === 'rich' || noteType === 'text' || noteType === 'meeting' || noteType === 'webclip') && (
+        {loaded && (noteType === 'rich' || noteType === 'text' || noteType === 'meeting' || noteType === 'webclip') && (
           <RichTextEditor
-            content={content}
-            onChange={handleContentChange}
+            key={revision}
+            content={doc.content}
+            onChange={(html) => change({ content: html })}
             placeholder={noteType === 'meeting' ? 'Meeting notes. Type / for commands, [[ to link notes' : 'Type / for commands, [[ to link notes'}
           />
         )}
 
-        {(noteType === 'checklist' || noteType === 'task') && (
-          <ChecklistEditor
-            content={content}
-            onChange={handleChecklistChange}
-          />
+        {loaded && (noteType === 'checklist' || noteType === 'task') && (
+          <ChecklistEditor key={revision} content={doc.content} onChange={(raw) => change({ content: raw })} />
         )}
 
-        {noteType === 'drawing' && (
-          <DrawingCanvas
-            content={content}
-            onChange={(dataUrl) => { setContent(dataUrl); scheduleAutoSave() }}
-          />
+        {loaded && noteType === 'drawing' && (
+          <DrawingCanvas key={revision} content={doc.content} onChange={(dataUrl) => change({ content: dataUrl })} />
         )}
 
-        {noteType === 'audio' && (
-          <AudioNoteSection />
+        {loaded && attachmentCount === 0 && ['audio', 'photo', 'file', 'pdf'].includes(noteType) && (
+          <Button
+            variant="outline"
+            className="my-4 h-11 w-full"
+            onClick={() => pickFiles(noteType === 'audio' ? 'audio/*' : noteType === 'photo' ? 'image/*' : '')}
+          >
+            <Plus className="h-4 w-4" /> Attach {noteType === 'audio' ? 'audio' : noteType === 'photo' ? 'a photo' : 'a file'}
+          </Button>
         )}
 
-        {noteType === 'photo' && (
-          <PhotoNoteSection />
-        )}
-
-        {(noteType === 'file' || noteType === 'pdf') && (
-          <FileNoteSection />
-        )}
-
-        <AttachmentPanel
-          noteId={currentNoteId}
-          onChanged={(attachments) => setNote((n) => n ? { ...n, attachments } : n)}
-        />
-
-        <NoteTasksPanel noteId={currentNoteId} />
-        </div>
-
-        <aside className="hidden space-y-3 xl:block">
-          <InfoPanel
-            title="Note info"
-            icon={Info}
-            rows={[
-              ['Type', NOTE_TYPE_LABELS[noteType] ?? 'Note'],
-              ['Notebook', currentNotebook?.title ?? 'No notebook'],
-              ['Words', String(wordCount)],
-              ['Characters', String(charCount)],
-            ]}
-          />
-          <InfoPanel
-            title="Connections"
-            icon={Link2}
-            rows={[
-              ['Linked notes', String(linkedNotes)],
-              ['Tasks', currentNoteId ? 'Embedded' : 'Save first'],
-              ['Backlinks', 'Tracked by [[links]]'],
-            ]}
-          />
-          <InfoPanel
-            title="Assets"
-            icon={Paperclip}
-            rows={[
-              ['Attachments', String(note?.attachments?.length ?? 0)],
-              ['OCR index', (note?.attachments?.length ?? 0) > 0 ? 'Ready' : 'None'],
-              ['Export', 'JSON, HTML, MD, PDF'],
-            ]}
-          />
-          <div className="rounded-2xl border border-border/60 bg-surface-1 p-3">
-            <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-              <ShieldCheck className="h-4 w-4 text-primary" />
-              Secure actions
-            </div>
-            <div className="grid gap-2">
-              <Button size="sm" variant="outline" onClick={save}>
-                <Save className="h-4 w-4" /> Save snapshot
-              </Button>
-              {currentNoteId && (
-                <Button size="sm" variant="ghost" onClick={() => setShowVersionHistory(true)}>
-                  <History className="h-4 w-4" /> Version history
-                </Button>
-              )}
-              {currentNoteId && (
-                <Button size="sm" variant="ghost" onClick={() => setShowShare(true)}>
-                  <Share2 className="h-4 w-4" /> Share
-                </Button>
-              )}
-            </div>
+        {noteId && (
+          <div className={attachmentCount === 0 ? 'hidden' : undefined}>
+            <AttachmentPanel
+              key={attachmentsRevision}
+              noteId={noteId}
+              onChanged={(attachments) => setNote((current) => (current ? { ...current, attachments } : current))}
+            />
           </div>
-        </aside>
+        )}
+
+        {noteId && showTasks && <NoteTasksPanel noteId={noteId} />}
       </div>
 
-      {/* Version History dialog */}
-      {currentNoteId && (
+      <input
+        ref={fileInput}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          void attach(Array.from(event.target.files ?? []))
+          event.target.value = ''
+        }}
+      />
+
+      <AddSheet open={showAdd} onClose={() => setShowAdd(false)} onPick={(action) => void handleAdd(action)} />
+
+      {noteId && (
         <VersionHistory
-          noteId={currentNoteId}
-          open={showVersionHistory}
-          onClose={() => setShowVersionHistory(false)}
-          onRestore={handleRestoreVersion}
+          noteId={noteId}
+          open={showHistory}
+          onClose={() => setShowHistory(false)}
+          onRestore={(version: NoteVersion) => {
+            replaceText(version.title, version.content)
+            toast.success('Version restored')
+          }}
         />
       )}
 
-      {/* Templates gallery */}
       <TemplatesGallery
         open={showTemplates}
         onClose={() => setShowTemplates(false)}
-        onSelect={handleTemplateSelect}
+        onSelect={(template: NoteTemplate) =>
+          replaceText(template.title.replace('{Date}', new Date().toLocaleDateString()), template.content)
+        }
       />
 
-      {currentNoteId && (
-        <ShareNoteDialog
-          noteId={currentNoteId}
-          open={showShare}
-          onClose={() => setShowShare(false)}
-        />
-      )}
+      {noteId && <ShareNoteDialog noteId={noteId} open={showShare} onClose={() => setShowShare(false)} />}
     </div>
   )
 }
 
-function AudioNoteSection() {
-  return (
-    <div className="flex flex-col items-center gap-4 py-10">
-      <div className="flex h-20 w-20 items-center justify-center rounded-full bg-red-950/40 border-2 border-red-800/40">
-        <span className="text-3xl">🎤</span>
-      </div>
-      <p className="text-sm text-muted-foreground">Audio recording requires Capacitor on mobile</p>
-      <Button variant="outline" size="sm">Attach Audio File</Button>
-    </div>
-  )
-}
-
-function PhotoNoteSection() {
-  return (
-    <div className="flex flex-col items-center gap-4 py-10">
-      <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-blue-950/40 border-2 border-blue-800/40">
-        <span className="text-3xl">📷</span>
-      </div>
-      <p className="text-sm text-muted-foreground">Camera requires Capacitor on mobile</p>
-      <Button variant="outline" size="sm">Attach Photo</Button>
-    </div>
-  )
-}
-
-function FileNoteSection() {
-  return (
-    <div className="flex flex-col items-center gap-4 py-10">
-      <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-surface-2 border border-border">
-        <span className="text-3xl">📎</span>
-      </div>
-      <p className="text-sm text-muted-foreground">Attach any file to this note</p>
-      <Button variant="outline" size="sm">Attach File</Button>
-    </div>
-  )
-}
-
-function InfoPanel({
-  title,
-  icon: Icon,
-  rows,
-}: {
-  title: string
-  icon: React.ElementType
-  rows: Array<[string, string]>
-}) {
-  return (
-    <section className="rounded-2xl border border-border/60 bg-surface-1 p-3">
-      <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-        <Icon className="h-4 w-4 text-primary" />
-        {title}
-      </div>
-      <div className="space-y-2">
-        {rows.map(([label, value]) => (
-          <div key={label} className="flex items-center justify-between gap-3 rounded-lg bg-surface-2 px-2.5 py-2 text-xs">
-            <span className="text-muted-foreground">{label}</span>
-            <span className="truncate text-right font-medium">{value}</span>
-          </div>
-        ))}
-      </div>
-    </section>
-  )
+function title120(title: string): string {
+  return title.length > 80 ? `, title ${title.length} of 120 characters` : ''
 }
