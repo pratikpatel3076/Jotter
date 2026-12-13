@@ -1,12 +1,28 @@
 package com.jotter.app
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.core.content.edit
 import org.json.JSONObject
 import java.net.HttpCookie
 import java.net.HttpURLConnection
 import java.net.URL
+
+// These follow the app's own build type. Build.TYPE describes the phone's Android
+// image instead, so a debug build on a real phone would be treated as production.
+
+/** Debug builds talk to the backend on the development computer. */
+internal fun defaultServerUrl(debuggable: Boolean, hardware: String): String = when {
+    !debuggable -> "https://api.jotter.app/api"
+    // The emulator reaches the computer at 10.0.2.2.
+    hardware == "ranchu" || hardware == "goldfish" -> "http://10.0.2.2:8000/api"
+    // A phone on a cable needs: adb reverse tcp:8000 tcp:8000
+    else -> "http://localhost:8000/api"
+}
+
+internal fun allowsServerUrl(url: String, debuggable: Boolean): Boolean =
+    debuggable || url.startsWith("https://")
 
 /**
  * Pushes notes to the Jotter server.
@@ -19,6 +35,7 @@ import java.net.URL
  */
 class SyncClient(context: Context) {
     private val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+    private val debuggable = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     sealed class SignInResult {
         object Success : SignInResult()
@@ -26,7 +43,7 @@ class SyncClient(context: Context) {
     }
 
     var serverBaseUrl: String
-        get() = prefs.getString("server", null) ?: defaultBaseUrl()
+        get() = prefs.getString("server", null) ?: defaultServerUrl(debuggable, Build.HARDWARE)
         set(value) = prefs.edit { putString("server", value.trimEnd('/')) }
 
     val signedInEmail: String?
@@ -34,11 +51,6 @@ class SyncClient(context: Context) {
 
     val isSignedIn: Boolean
         get() = masterKey() != null && accessToken() != null
-
-    private fun defaultBaseUrl(): String {
-        return if (Build.TYPE == "user") "https://api.jotter.app/api"
-        else "http://10.0.2.2:8000/api"
-    }
 
     private fun api(path: String) = "$serverBaseUrl/v1$path"
 
@@ -141,8 +153,8 @@ class SyncClient(context: Context) {
 
     private fun request(method: String, url: String, body: JSONObject, auth: Boolean): Response? {
         return try {
-            if (Build.TYPE == "user" && !url.startsWith("https://")) {
-                android.util.Log.e("SyncClient", "Production build rejected non-HTTPS URL: $url")
+            if (!allowsServerUrl(url, debuggable)) {
+                android.util.Log.e("SyncClient", "Release build rejected non-HTTPS URL: $url")
                 return null
             }
             val token = if (auth) accessToken() ?: return null else null
