@@ -13,7 +13,7 @@ import {
 import { cn } from '@/lib/utils'
 import type { Notebook } from '@/types'
 
-const COLORS = ['#6366f1', '#22c55e', '#f97316', '#ef4444', '#a855f7', '#14b8a6', '#eab308', '#ec4899']
+const COLORS = ['#E2B04A', '#8AB4F8', '#5FBFA5', '#E8999B', '#6366f1', '#22c55e', '#f97316', '#ef4444', '#a855f7', '#14b8a6', '#eab308', '#ec4899']
 
 function parseCategories(value: string): string[] {
   return Array.from(new Set(value.split(',').map((item) => item.trim()).filter(Boolean))).slice(0, 12)

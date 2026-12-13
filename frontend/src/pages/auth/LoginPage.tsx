@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Eye, EyeOff, Lock, Mail, ShieldCheck } from 'lucide-react'
+import { Eye, EyeOff, Lock, Mail } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useAuth } from '@/hooks/useAuth'
@@ -31,9 +31,7 @@ export default function LoginPage() {
     <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-10">
       {/* Logo */}
       <div className="mb-8 flex flex-col items-center gap-3">
-        <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/20 shadow-lg shadow-primary/10">
-          <ShieldCheck className="h-8 w-8 text-primary" />
-        </div>
+        <img src="/favicon.svg" alt="" className="h-16 w-16 rounded-2xl" />
         <div className="text-center">
           <h1 className="text-2xl font-extrabold text-foreground">Jotter</h1>
           <p className="text-sm text-muted-foreground">Encrypted. Private. Yours.</p>

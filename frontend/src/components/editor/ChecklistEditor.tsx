@@ -92,7 +92,7 @@ export function ChecklistEditor({ content, onChange, readOnly = false }: Props) 
               )}
             >
               {item.checked && (
-                <svg viewBox="0 0 12 12" className="h-full w-full text-white p-0.5">
+                <svg viewBox="0 0 12 12" className="h-full w-full text-primary-foreground p-0.5">
                   <polyline points="1,6 5,10 11,2" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
               )}

@@ -175,7 +175,7 @@ function BubbleButton({
       title={title}
       className={cn(
         'flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
-        active ? 'bg-primary text-white' : 'text-muted-foreground hover:bg-surface-3 hover:text-foreground',
+        active ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-surface-3 hover:text-foreground',
       )}
     >
       {children}

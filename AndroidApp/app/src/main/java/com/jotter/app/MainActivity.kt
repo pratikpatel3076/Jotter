@@ -1,6 +1,5 @@
 package com.jotter.app
 
-import android.app.AlertDialog
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Intent
@@ -21,7 +20,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.IntentCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.google.android.material.floatingactionbutton.FloatingActionButton
+import androidx.appcompat.app.AlertDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -30,45 +30,55 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 
+internal enum class Screen { HOME, TASKS, MORE, EDITOR }
+
 class MainActivity : AppCompatActivity() {
-    private lateinit var db: JotterDb
-    private lateinit var attachmentStore: AttachmentStore
-    private lateinit var syncClient: SyncClient
-    private lateinit var list: LinearLayout
-    private lateinit var search: EditText
-    private var activeNote: Note? = null
+    internal lateinit var db: JotterDb
+    internal lateinit var attachmentStore: AttachmentStore
+    internal lateinit var syncClient: SyncClient
+    internal lateinit var list: LinearLayout
+    internal lateinit var composer: View
+    internal var screen = Screen.HOME
+    internal var activeNote: Note? = null
+    /** The note whose undo history is loaded. */
+    internal var editingId: String? = null
+    /** A note just created by the composer (id to initial text), discarded if left untouched. */
+    private var freshNote: Pair<String, String>? = null
+    private var waitingForPicker = false
     private val autosaveHandler = Handler(Looper.getMainLooper())
     private var autosaveTask: Runnable? = null
-    private var selectedNotebookId: String? = null
-    private var selectedTagId: String? = null
-    private var includeArchived = false
-    private val undoStack = mutableListOf<Pair<String, String>>()
-    private val redoStack = mutableListOf<Pair<String, String>>()
-    private var suppressEditorHistory = false
-    private var lastHistoryAt = 0L
+    internal var selectedNotebookId: String? = null
+    internal var selectedTagId: String? = null
+    internal var includeArchived = false
+    internal var filterChecklists = false
+    internal var filterFiles = false
+    internal var searchQuery = ""
+    internal var searchOpen = false
+    internal var syncRunning = false
+    internal val undoStack = mutableListOf<Pair<String, String>>()
+    internal val redoStack = mutableListOf<Pair<String, String>>()
+    internal var suppressEditorHistory = false
+    internal var lastHistoryAt = 0L
 
-    private val pickAttachment = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    internal val pickAttachment = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         val note = activeNote ?: return@registerForActivityResult
-        if (uri != null) {
-            val item = attachmentStore.importUri(note.id, uri)
-            db.addAttachment(item)
-            openEditor(note.id)
-        }
+        if (uri != null) db.addAttachment(attachmentStore.importUri(note.id, uri))
+        afterPicker(note.id, added = uri != null)
     }
 
-    private val capturePhoto = registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+    internal val capturePhoto = registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
         val note = activeNote ?: return@registerForActivityResult
-        if (bitmap != null) {
-            db.addAttachment(attachmentStore.importBitmap(note.id, bitmap))
-            openEditor(note.id)
-        }
+        if (bitmap != null) db.addAttachment(attachmentStore.importBitmap(note.id, bitmap))
+        afterPicker(note.id, added = bitmap != null)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // targetSdk 35+ draws edge-to-edge: keep every screen clear of the status and navigation bars.
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+            )
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
@@ -78,23 +88,78 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (activeNote != null) {
-                    flushAutosave()
-                    showHome()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    screen == Screen.EDITOR -> { leaveEditor(); showHome() }
+                    screen != Screen.HOME -> showHome()
+                    searchOpen -> { searchOpen = false; searchQuery = ""; showHome() }
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                        isEnabled = true
+                    }
                 }
             }
         })
-        showHome()
+        val open = savedInstanceState?.getString(OPEN_NOTE)
+        if (open != null && db.getNote(open) != null) openEditor(open) else showHome()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // The camera or picker may destroy this activity; its result needs the note back.
+        if (screen == Screen.EDITOR || waitingForPicker) outState.putString(OPEN_NOTE, activeNote?.id)
+    }
+
+    override fun onStop() {
+        flushAutosave()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        flushAutosave()
         handleShareIntent(intent)
         showHome()
+    }
+
+    internal fun startNote(content: String) {
+        val note = db.createNote("", content, notebookId = selectedNotebookId ?: JotterDb.DEFAULT_NOTEBOOK_ID)
+        freshNote = note.id to content
+        openEditor(note.id, focusText = true)
+    }
+
+    /** A note that exists only to hold what the camera or file picker returns. */
+    internal fun startPickerNote(launch: () -> Unit) {
+        val note = db.createNote("", "", notebookId = selectedNotebookId ?: JotterDb.DEFAULT_NOTEBOOK_ID)
+        freshNote = note.id to ""
+        activeNote = note
+        waitingForPicker = true
+        launch()
+    }
+
+    private fun afterPicker(noteId: String, added: Boolean) {
+        val cancelledNewNote = waitingForPicker && !added
+        waitingForPicker = false
+        if (cancelledNewNote) {
+            leaveEditor()
+            showHome()
+        } else {
+            openEditor(noteId)
+        }
+    }
+
+    internal fun leaveEditor() {
+        flushAutosave()
+        freshNote?.let { (id, initial) -> db.discardIfEmpty(id, "Untitled", initial) }
+        freshNote = null
+        activeNote = null
+        editingId = null
+    }
+
+    internal fun showKeyboard(view: View) {
+        view.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(view, 0)
     }
 
     private fun handleShareIntent(intent: Intent) {
@@ -110,394 +175,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showHome() {
-        activeNote = null
-        val root = vertical()
-        TextView(this).apply {
-            text = "Jotter"
-            textSize = 22f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(16), dp(14), dp(16), dp(4))
-            root.addView(this)
-        }
-        val header = horizontal().apply {
-            setPadding(dp(12), 0, dp(12), dp(8))
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
-        listOf<Pair<String, () -> Unit>>(
-            "Sync" to { syncAll() },
-            "Tasks" to { showTasks() },
-            "Dashboard" to { showDashboard() },
-            "More" to { moreDialog() }
-        ).forEach { (label, action) ->
-            Button(this).apply {
-                text = label
-                textSize = 12f
-                isAllCaps = false
-                maxLines = 1
-                setOnClickListener { action() }
-                header.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    setMargins(dp(2), 0, dp(2), 0)
-                })
-            }
-        }
-        root.addView(header)
-
-        val filters = horizontal().apply {
-            setPadding(dp(12), 0, dp(12), dp(8))
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
-        val notebooks = listOf(Notebook("", "All notebooks")) + db.listNotebooks()
-        Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, notebooks.map { it.name })
-            val selectedIndex = notebooks.indexOfFirst { it.id == (selectedNotebookId ?: "") }.coerceAtLeast(0)
-            setSelection(selectedIndex)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    selectedNotebookId = notebooks[position].id.ifBlank { null }
-                    if (::list.isInitialized) refreshList()
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-            filters.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        Button(this).apply {
-            text = "+"
-            setOnClickListener { addNotebookDialog() }
-            filters.addView(this)
-        }
-        root.addView(filters)
-
-        val tagFilters = horizontal().apply {
-            setPadding(dp(12), 0, dp(12), dp(8))
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
-        val tags = listOf(TagItem("", "All tags")) + db.listTags()
-        Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, tags.map { if (it.id.isBlank()) it.name else "#${it.name}" })
-            val selectedIndex = tags.indexOfFirst { it.id == (selectedTagId ?: "") }.coerceAtLeast(0)
-            setSelection(selectedIndex)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    selectedTagId = tags[position].id.ifBlank { null }
-                    if (::list.isInitialized) refreshList()
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-            tagFilters.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        CheckBox(this).apply {
-            text = "Archived"
-            isChecked = includeArchived
-            setOnCheckedChangeListener { _, checked ->
-                includeArchived = checked
-                refreshList()
-            }
-            tagFilters.addView(this)
-        }
-        root.addView(tagFilters)
-
-        search = EditText(this).apply {
-            hint = "Search notes, PDFs, images, attachments"
-            setSingleLine(true)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            setOnEditorActionListener { _, _, _ -> refreshList(); hideKeyboard(); true }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = refreshList()
-                override fun afterTextChanged(s: Editable?) = Unit
-            })
-        }
-        root.addView(search)
-
-        val scroll = ScrollView(this)
-        list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(96))
-        }
-        scroll.addView(list)
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        val fab = FloatingActionButton(this).apply {
-            setImageResource(android.R.drawable.ic_input_add)
-            setOnClickListener { templatePickerDialog() }
-        }
-        val frame = FrameLayout(this)
-        frame.addView(root)
-        frame.addView(fab, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.BOTTOM or android.view.Gravity.END).apply {
-            setMargins(0, 0, dp(20), dp(20))
-        })
-        setContentView(frame)
-        refreshList()
-    }
-
-    private fun refreshList() {
-        list.removeAllViews()
-        db.listNotes(search.text.toString(), selectedNotebookId, selectedTagId, includeArchived).forEach { note ->
-            list.addView(noteRow(note))
-        }
-    }
-
-    private fun noteRow(note: Note): View {
-        return vertical().apply {
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(0xFF1C1C22.toInt())
-            }
-            val title = TextView(context).apply {
-                text = note.title.ifBlank { "Untitled" }
-                textSize = 16f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-            }
-            val body = TextView(context).apply {
-                text = note.content.take(160)
-                textSize = 13f
-                setTextColor(0xFFB8B8C2.toInt())
-            }
-            val meta = TextView(context).apply {
-                val tags = db.noteTags(note.id).joinToString(" ") { "#${it.name}" }
-                text = listOf(note.type, tags, DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(note.updatedAt))
-                    .filter { it.isNotBlank() }
-                    .joinToString(" · ")
-                textSize = 11f
-                setTextColor(0xFF8B8B96.toInt())
-            }
-            val actions = horizontal()
-            Button(context).apply {
-                text = if (note.isPinned) "Unpin" else "Pin"
-                setOnClickListener {
-                    db.pinNote(note.id, !note.isPinned)
-                    refreshList()
-                }
-                actions.addView(this)
-            }
-            Button(context).apply {
-                text = if (note.isArchived) "Unarchive" else "Archive"
-                setOnClickListener {
-                    db.archiveNote(note.id, !note.isArchived)
-                    refreshList()
-                }
-                actions.addView(this)
-            }
-            Button(context).apply {
-                text = "Copy"
-                setOnClickListener {
-                    db.duplicateNote(note.id)
-                    refreshList()
-                }
-                actions.addView(this)
-            }
-            Button(context).apply {
-                text = "Delete"
-                setOnClickListener {
-                    db.deleteNote(note.id)
-                    refreshList()
-                }
-                actions.addView(this)
-            }
-            addView(title)
-            if (note.content.isNotBlank()) addView(body)
-            addView(meta)
-            addView(actions)
-            setOnClickListener { openEditor(note.id) }
-            (layoutParams as? LinearLayout.LayoutParams)?.setMargins(0, 0, 0, dp(8))
-        }.also {
-            it.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, 0, 0, dp(8))
-            }
-        }
-    }
-
-    private fun openEditor(noteId: String) {
-        val note = db.getNote(noteId) ?: return
-        activeNote = note
-        autosaveTask?.let { autosaveHandler.removeCallbacks(it) }
-        undoStack.clear()
-        redoStack.clear()
-        lastHistoryAt = 0L
-        val root = vertical().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        val top = horizontal()
-        Button(this).apply {
-            text = "Back"
-            setOnClickListener { flushAutosave(); showHome() }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Notebook"
-            setOnClickListener { moveNotebookDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = if (note.isPinned) "Unpin" else "Pin"
-            setOnClickListener {
-                flushAutosave()
-                db.pinNote(note.id, !note.isPinned)
-                openEditor(note.id)
-            }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "History"
-            setOnClickListener { historyDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Attach"
-            setOnClickListener { pickAttachment.launch("*/*") }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Photo"
-            setOnClickListener { capturePhoto.launch(null) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Audio"
-            setOnClickListener { pickAttachment.launch("audio/*") }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Task"
-            setOnClickListener { addTaskDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Calendar"
-            setOnClickListener { addCalendarDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "AI"
-            setOnClickListener { aiDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Team"
-            setOnClickListener { collaborationDialog(note.id) }
-            top.addView(this)
-        }
-        Button(this).apply {
-            text = "Share"
-            setOnClickListener { shareDialog(note) }
-            top.addView(this)
-        }
-        root.addView(top)
-
-        val editActions = horizontal()
-        lateinit var title: EditText
-        lateinit var content: EditText
-        fun currentSnapshot() = title.text.toString() to content.text.toString()
-        fun applySnapshot(snapshot: Pair<String, String>) {
-            suppressEditorHistory = true
-            title.setText(snapshot.first)
-            content.setText(snapshot.second)
-            title.setSelection(title.text.length)
-            content.setSelection(content.text.length)
-            suppressEditorHistory = false
-            scheduleAutosave(note.id, title, content)
-        }
-        Button(this).apply {
-            text = "Undo"
-            setOnClickListener {
-                if (undoStack.isNotEmpty()) {
-                    redoStack.add(currentSnapshot())
-                    applySnapshot(undoStack.removeAt(undoStack.lastIndex))
-                }
-            }
-            editActions.addView(this)
-        }
-        Button(this).apply {
-            text = "Redo"
-            setOnClickListener {
-                if (redoStack.isNotEmpty()) {
-                    undoStack.add(currentSnapshot())
-                    applySnapshot(redoStack.removeAt(redoStack.lastIndex))
-                }
-            }
-            editActions.addView(this)
-        }
-        Button(this).apply {
-            text = if (note.isArchived) "Unarchive" else "Archive"
-            setOnClickListener {
-                flushAutosave()
-                db.archiveNote(note.id, !note.isArchived)
-                showHome()
-            }
-            editActions.addView(this)
-        }
-        Button(this).apply {
-            text = "Delete"
-            setOnClickListener {
-                db.deleteNote(note.id)
-                showHome()
-            }
-            editActions.addView(this)
-        }
-        root.addView(editActions)
-
-        title = EditText(this).apply {
-            hint = "Title"
-            textSize = 22f
-            setText(note.title)
-        }
-        content = EditText(this).apply {
-            hint = "Start writing"
-            minLines = 10
-            gravity = android.view.Gravity.TOP
-            setText(note.content)
-        }
-        root.addView(title)
-        root.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        val details = TextView(this).apply {
-            text = buildString {
-                val tasks = db.listTasks(note.id)
-                val attachments = db.listAttachments(note.id)
-                val events = db.listCalendarLinks(note.id)
-                val tags = db.noteTags(note.id)
-                val comments = db.listComments(note.id)
-                val shares = db.listShares(note.id)
-                append("Auto-saving")
-                if (tags.isNotEmpty()) append("\nTags: ").append(tags.joinToString(" ") { "#${it.name}" })
-                if (note.sourceUrl != null) append("\nSource: ").append(note.sourceUrl)
-                if (events.isNotEmpty()) append("\n\nCalendar\n").append(events.joinToString("\n") { "${it.title} - ${formatDateTime(it.startsAt)}" })
-                if (tasks.isNotEmpty()) append("\n\nTasks\n").append(tasks.joinToString("\n") { taskLine(it) })
-                if (attachments.isNotEmpty()) append("\n\nAttachments\n").append(attachments.joinToString("\n") { "${it.fileName} (${it.mimeType}, ${it.fileSize} bytes)\n${it.previewText}" })
-                if (shares.isNotEmpty()) append("\n\nShared with\n").append(shares.joinToString("\n") { "${it.recipient} (${it.permission})" })
-                if (comments.isNotEmpty()) append("\n\nComments\n").append(comments.joinToString("\n") { "${it.author}: ${it.body}" })
-            }
-            setTextColor(0xFFB8B8C2.toInt())
-        }
-        root.addView(details)
-
-        val watcher = object : TextWatcher {
-            private var before = note.title to note.content
-
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-                if (!suppressEditorHistory) before = currentSnapshot()
-            }
-
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-
-            override fun afterTextChanged(s: Editable?) {
-                if (suppressEditorHistory) return
-                if (undoStack.lastOrNull() != before) {
-                    undoStack.add(before)
-                    if (undoStack.size > 100) undoStack.removeAt(0)
-                }
-                redoStack.clear()
-                scheduleAutosave(note.id, title, content)
-            }
-        }
-        title.addTextChangedListener(watcher)
-        content.addTextChangedListener(watcher)
-        setContentView(root)
-    }
-
-    private fun scheduleAutosave(noteId: String, title: EditText, content: EditText) {
+    internal fun scheduleAutosave(noteId: String, title: EditText, content: EditText) {
         autosaveTask?.let { autosaveHandler.removeCallbacks(it) }
         autosaveTask = Runnable {
+            autosaveTask = null
             val current = db.getNote(noteId) ?: return@Runnable
             val newTitle = title.text.toString().ifBlank { "Untitled" }
             val newContent = content.text.toString()
@@ -512,17 +193,16 @@ class MainActivity : AppCompatActivity() {
         autosaveHandler.postDelayed(autosaveTask!!, 800)
     }
 
-    private fun flushAutosave() {
+    internal fun flushAutosave() {
         autosaveTask?.let {
             autosaveHandler.removeCallbacks(it)
             it.run()
         }
-        autosaveTask = null
     }
 
-    private fun addNotebookDialog() {
+    internal fun addNotebookDialog() {
         val input = EditText(this).apply { hint = "Notebook name" }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("New notebook")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
@@ -534,9 +214,9 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun moveNotebookDialog(noteId: String) {
+    internal fun moveNotebookDialog(noteId: String) {
         val notebooks = db.listNotebooks()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Move to notebook")
             .setItems(notebooks.map { it.name }.toTypedArray()) { _, which ->
                 val note = db.getNote(noteId) ?: return@setItems
@@ -546,7 +226,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun historyDialog(noteId: String) {
+    internal fun historyDialog(noteId: String) {
         flushAutosave()
         val history = db.listHistory(noteId)
         if (history.isEmpty()) {
@@ -556,7 +236,7 @@ class MainActivity : AppCompatActivity() {
         val labels = history.map {
             DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(it.createdAt)
         }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Restore history")
             .setItems(labels) { _, which ->
                 val current = db.getNote(noteId) ?: return@setItems
@@ -567,68 +247,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showDashboard() {
-        activeNote = null
-        val root = vertical().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        val header = horizontal()
-        Button(this).apply {
-            text = "Back"
-            setOnClickListener { showHome() }
-            header.addView(this)
-        }
-        TextView(this).apply {
-            text = "Dashboard"
-            textSize = 22f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            header.addView(this)
-        }
-        root.addView(header)
-
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val notes = db.listNotes(includeArchived = false)
-        val pinned = notes.filter { it.isPinned }
-        val tasks = db.listTasks().filter { !it.done }
-        val events = db.listCalendarLinks().filter { it.startsAt >= System.currentTimeMillis() }.take(5)
-        val shortcuts = db.listShortcuts()
-        dashboardSection(body, "Shortcuts", shortcuts.map { shortcut ->
-            "${shortcut.label} (${shortcut.targetType})" to { openShortcut(shortcut) }
-        })
-        dashboardSection(body, "Pinned", pinned.take(5).map { it.title to { openEditor(it.id) } })
-        dashboardSection(body, "Recent", notes.take(8).map { it.title to { openEditor(it.id) } })
-        dashboardSection(body, "Due tasks", tasks.take(8).map { taskLine(it) to { it.noteId?.let { noteId -> openEditor(noteId) } ?: showTasks() } })
-        dashboardSection(body, "Agenda", events.map { "${formatDateTime(it.startsAt)} ${it.title}" to { openEditor(it.noteId) } })
-        val scroll = ScrollView(this)
-        scroll.addView(body)
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
-    }
-
-    private fun dashboardSection(parent: LinearLayout, title: String, rows: List<Pair<String, () -> Unit>>) {
-        TextView(this).apply {
-            text = title
-            textSize = 18f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, dp(14), 0, dp(4))
-            parent.addView(this)
-        }
-        if (rows.isEmpty()) {
-            TextView(this).apply {
-                text = "Nothing here"
-                setTextColor(0xFF8B8B96.toInt())
-                parent.addView(this)
-            }
-            return
-        }
-        rows.forEach { row ->
-            Button(this).apply {
-                text = row.first
-                setOnClickListener { row.second.invoke() }
-                parent.addView(this)
-            }
-        }
-    }
-
-    private fun openShortcut(shortcut: ShortcutItem) {
+    internal fun openShortcut(shortcut: ShortcutItem) {
         when (shortcut.targetType) {
             "note" -> openEditor(shortcut.targetId)
             "notebook" -> {
@@ -642,10 +261,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun templatePickerDialog() {
+    internal fun templatePickerDialog() {
         val templates = db.listTemplates()
         val labels = arrayOf("Blank note") + templates.map { it.name }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("New note")
             .setItems(labels) { _, which ->
                 val note = if (which == 0) {
@@ -665,7 +284,7 @@ class MainActivity : AppCompatActivity() {
             hint = "Template name"
             setText(note.title)
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Create template")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
@@ -676,8 +295,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun collaborationDialog(noteId: String) {
-        AlertDialog.Builder(this)
+    internal fun collaborationDialog(noteId: String) {
+        MaterialAlertDialogBuilder(this)
             .setTitle("Team")
             .setItems(arrayOf("Share permission", "Add comment", "Activity", "Add shortcut", "Create template")) { _, which ->
                 when (which) {
@@ -699,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(recipient)
         root.addView(permission)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Share note")
             .setView(root)
             .setPositiveButton("Share") { _, _ ->
@@ -712,7 +331,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun addCommentDialog(noteId: String) {
         val input = EditText(this).apply { hint = "Comment" }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Add comment")
             .setView(input)
             .setPositiveButton("Add") { _, _ ->
@@ -729,17 +348,17 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Shortcut added", Toast.LENGTH_SHORT).show()
     }
 
-    private fun activityDialog(noteId: String? = null) {
+    internal fun activityDialog(noteId: String? = null) {
         val items = db.listActivity(noteId)
         val labels = items.map { "${formatDateTime(it.createdAt)} ${it.action}\n${it.detail}" }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Activity")
             .setItems(if (labels.isEmpty()) arrayOf("No activity") else labels, null)
             .show()
     }
 
-    private fun aiDialog(noteId: String) {
-        AlertDialog.Builder(this)
+    internal fun aiDialog(noteId: String) {
+        MaterialAlertDialogBuilder(this)
             .setTitle("AI assistant")
             .setItems(arrayOf("Summarize", "Extract action items", "Rewrite clearly", "Auto-tag", "Ask current note", "AI history")) { _, which ->
                 when (which) {
@@ -756,7 +375,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAiResult(noteId: String, action: String, result: String, applyToNote: Boolean) {
         db.addAiAction(noteId, action, result)
-        val builder = AlertDialog.Builder(this)
+        val builder = MaterialAlertDialogBuilder(this)
             .setTitle(action.replace('_', ' '))
             .setMessage(result)
             .setNegativeButton("Close", null)
@@ -807,7 +426,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun askNoteDialog(noteId: String) {
         val input = EditText(this).apply { hint = "Question" }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Ask current note")
             .setView(input)
             .setPositiveButton("Ask") { _, _ ->
@@ -823,80 +442,15 @@ class MainActivity : AppCompatActivity() {
     private fun aiHistoryDialog(noteId: String) {
         val items = db.listAiActions(noteId)
         val labels = items.map { "${formatDateTime(it.createdAt)} ${it.action}\n${it.result.take(160)}" }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("AI history")
             .setItems(if (labels.isEmpty()) arrayOf("No AI actions") else labels, null)
             .show()
     }
 
-    private fun moreDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("More")
-            .setItems(arrayOf("Saved searches", "Save current search", "Attachment OCR queue", "Calendar agenda", "Sync queue", "Export backup", "Templates", "Settings", "Activity")) { _, which ->
-                when (which) {
-                    0 -> savedSearchesDialog()
-                    1 -> saveCurrentSearchDialog()
-                    2 -> attachmentQueueDialog()
-                    3 -> calendarAgendaDialog()
-                    4 -> syncQueueDialog()
-                    5 -> exportBackup()
-                    6 -> templatesDialog()
-                    7 -> settingsDialog()
-                    8 -> activityDialog()
-                }
-            }
-            .show()
-    }
-
-    private fun showTasks() {
-        activeNote = null
-        val root = vertical().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        val header = horizontal()
-        Button(this).apply {
-            text = "Back"
-            setOnClickListener { showHome() }
-            header.addView(this)
-        }
-        TextView(this).apply {
-            text = "Tasks"
-            textSize = 22f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            header.addView(this)
-        }
-        root.addView(header)
-        val scroll = ScrollView(this)
-        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        db.listTasks().forEach { task ->
-            val row = horizontal().apply { setPadding(0, dp(6), 0, dp(6)) }
-            CheckBox(this).apply {
-                text = taskLine(task)
-                isChecked = task.done
-                setOnCheckedChangeListener { _, checked ->
-                    db.toggleTask(task.id, checked)
-                    showTasks()
-                }
-                row.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            }
-            Button(this).apply {
-                text = "Open"
-                setOnClickListener { task.noteId?.let { openEditor(it) } }
-                row.addView(this)
-            }
-            Button(this).apply {
-                text = "Edit"
-                setOnClickListener { editTaskDialog(task) }
-                row.addView(this)
-            }
-            rows.addView(row)
-        }
-        scroll.addView(rows)
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
-    }
-
-    private fun addTaskDialog(noteId: String) {
+    internal fun addTaskDialog(noteId: String) {
         val input = EditText(this).apply { hint = "Task title" }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Add task")
             .setView(input)
             .setPositiveButton("Add") { _, _ ->
@@ -908,7 +462,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun editTaskDialog(task: TaskItem) {
+    internal fun editTaskDialog(task: TaskItem) {
         val root = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
         val due = EditText(this).apply {
             hint = "Due: yyyy-MM-dd HH:mm"
@@ -925,7 +479,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(due)
         root.addView(reminder)
         root.addView(priority)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Task schedule")
             .setView(root)
             .setPositiveButton("Save") { _, _ ->
@@ -933,19 +487,19 @@ class MainActivity : AppCompatActivity() {
                 val reminderAt = parseInputDateTime(reminder.text.toString())
                 db.updateTaskSchedule(task.id, dueAt, reminderAt, priority.selectedItemPosition)
                 if (reminderAt != null) scheduleTaskReminder(task, reminderAt)
-                task.noteId?.let { openEditor(it) } ?: showTasks()
+                task.noteId?.takeIf { screen != Screen.TASKS }?.let { openEditor(it) } ?: showTasks()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun addCalendarDialog(noteId: String) {
+    internal fun addCalendarDialog(noteId: String) {
         val root = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
         val title = EditText(this).apply { hint = "Event title" }
         val startsAt = EditText(this).apply { hint = "Starts: yyyy-MM-dd HH:mm" }
         root.addView(title)
         root.addView(startsAt)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Link calendar event")
             .setView(root)
             .setPositiveButton("Add") { _, _ ->
@@ -962,23 +516,24 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun savedSearchesDialog() {
+    internal fun savedSearchesDialog() {
         val searches = db.listSavedSearches()
         if (searches.isEmpty()) {
             Toast.makeText(this, "No saved searches", Toast.LENGTH_SHORT).show()
             return
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Saved searches")
             .setItems(searches.map { it.name }.toTypedArray()) { _, which ->
-                search.setText(searches[which].query)
-                refreshList()
+                searchQuery = searches[which].query
+                searchOpen = true
+                showHome()
             }
             .show()
     }
 
-    private fun saveCurrentSearchDialog() {
-        val query = if (::search.isInitialized) search.text.toString() else ""
+    internal fun saveCurrentSearchDialog() {
+        val query = searchQuery
         if (query.isBlank()) {
             Toast.makeText(this, "Search text is empty", Toast.LENGTH_SHORT).show()
             return
@@ -987,7 +542,7 @@ class MainActivity : AppCompatActivity() {
             hint = "Saved search name"
             setText(query)
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Save search")
             .setView(input)
             .setPositiveButton("Save") { _, _ -> db.addSavedSearch(input.text.toString(), query) }
@@ -995,10 +550,10 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun templatesDialog() {
+    internal fun templatesDialog() {
         val templates = db.listTemplates()
         val labels = templates.map { "${it.name}\n${it.title}" }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Templates")
             .setItems(if (labels.isEmpty()) arrayOf("No templates") else labels) { _, which ->
                 if (templates.isNotEmpty()) {
@@ -1022,7 +577,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(name)
         root.addView(title)
         root.addView(content)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("New template")
             .setView(root)
             .setPositiveButton("Create") { _, _ -> db.addTemplate(name.text.toString(), title.text.toString(), content.text.toString()) }
@@ -1030,24 +585,12 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun settingsDialog() {
+    internal fun settingsDialog() {
         val root = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
-        val density = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("comfortable", "compact"))
-            setSelection(if (db.getPreference("density", "comfortable") == "compact") 1 else 0)
-        }
-        val theme = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("dark", "light"))
-            setSelection(if (db.getPreference("theme", "dark") == "light") 1 else 0)
-        }
         val ai = CheckBox(this).apply {
             text = "Allow local AI helpers"
             isChecked = db.getPreference("local_ai", "true") == "true"
         }
-        root.addView(TextView(this).apply { text = "Density" })
-        root.addView(density)
-        root.addView(TextView(this).apply { text = "Theme" })
-        root.addView(theme)
         root.addView(ai)
         lateinit var dialog: AlertDialog
         val email = syncClient.signedInEmail
@@ -1062,26 +605,25 @@ class MainActivity : AppCompatActivity() {
                 if (email != null) {
                     syncClient.signOut()
                     Toast.makeText(this@MainActivity, "Signed out of sync", Toast.LENGTH_SHORT).show()
+                    showHome()
                 } else {
                     syncSignInDialog()
                 }
             }
         })
-        dialog = AlertDialog.Builder(this)
+        dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Settings")
             .setView(root)
             .setPositiveButton("Save") { _, _ ->
-                db.setPreference("density", density.selectedItem.toString())
-                db.setPreference("theme", theme.selectedItem.toString())
                 db.setPreference("local_ai", ai.isChecked.toString())
-                db.addActivity(null, "settings_updated", "density=${density.selectedItem}, theme=${theme.selectedItem}")
+                db.addActivity(null, "settings_updated", "local_ai=${ai.isChecked}")
                 showHome()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun syncSignInDialog() {
+    internal fun syncSignInDialog() {
         val root = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
         val email = EditText(this).apply {
             hint = "Email"
@@ -1096,7 +638,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(email)
         root.addView(password)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Sign in to sync")
             .setView(root)
             .setPositiveButton("Sign in") { _, _ ->
@@ -1110,6 +652,7 @@ class MainActivity : AppCompatActivity() {
                             is SyncClient.SignInResult.Failure -> result.message
                         }
                         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        if (screen == Screen.HOME) showHome()
                     }
                 }.start()
             }
@@ -1117,21 +660,21 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun attachmentQueueDialog() {
+    internal fun attachmentQueueDialog() {
         val items = db.listAllAttachments()
         val labels = items.map {
             "${it.fileName}\n${it.mimeType}, ${it.fileSize} bytes\n${it.extractedText.ifBlank { "Queued for future OCR/PDF extraction" }}"
         }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Attachment OCR queue")
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Attachment text queue")
             .setItems(if (labels.isEmpty()) arrayOf("No attachments") else labels, null)
             .show()
     }
 
-    private fun calendarAgendaDialog() {
+    internal fun calendarAgendaDialog() {
         val links = db.listCalendarLinks()
         val labels = links.map { "${formatDateTime(it.startsAt)} - ${it.title}" }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Calendar agenda")
             .setItems(if (labels.isEmpty()) arrayOf("No linked events") else labels) { _, which ->
                 if (links.isNotEmpty()) openEditor(links[which].noteId)
@@ -1139,16 +682,16 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun syncQueueDialog() {
+    internal fun syncQueueDialog() {
         val ops = db.listSyncOperations()
         val labels = ops.map { "${it.status}: ${it.entityType}/${it.operation} ${formatDateTime(it.createdAt)}" }.toTypedArray()
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Sync queue")
             .setItems(if (labels.isEmpty()) arrayOf("No sync operations") else labels, null)
             .show()
     }
 
-    private fun exportBackup() {
+    internal fun exportBackup() {
         val notes = db.listNotes(includeArchived = true)
         val json = JSONObject()
             .put("exported_at", System.currentTimeMillis())
@@ -1217,17 +760,6 @@ class MainActivity : AppCompatActivity() {
         (getSystemService(Context.ALARM_SERVICE) as AlarmManager).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, reminderAt, pending)
     }
 
-    private fun taskLine(task: TaskItem): String {
-        val priority = when (task.priority) {
-            2 -> "High"
-            1 -> "Medium"
-            else -> "Normal"
-        }
-        val due = task.dueAt?.let { " due ${formatDateTime(it)}" } ?: ""
-        val reminder = task.reminderAt?.let { " reminder ${formatDateTime(it)}" } ?: ""
-        return "${if (task.done) "[x]" else "[ ]"} [$priority] ${task.title}$due$reminder"
-    }
-
     private fun parseInputDateTime(value: String): Long? {
         if (value.isBlank()) return null
         return runCatching {
@@ -1237,10 +769,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun formatInputDateTime(value: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(value)
 
-    private fun formatDateTime(value: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(value)
+    internal fun formatDateTime(value: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(value)
 
-
-    private fun shareDialog(note: Note) {
+    internal fun shareDialog(note: Note) {
         val share = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, note.title)
@@ -1249,41 +780,46 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(share, "Share note"))
     }
 
-    private fun syncAll() {
+    internal fun syncAll() {
         if (!syncClient.isSignedIn) {
             // Notes are only pushed encrypted with the account key; without it, send nothing.
-            Toast.makeText(this, "Sign in under More > Settings to sync encrypted notes", Toast.LENGTH_LONG).show()
+            syncSignInDialog()
             return
         }
+        if (syncRunning) return
+        syncRunning = true
+        if (screen == Screen.HOME) showHome()
         Thread {
-            // Failed pushes are retried too; oldest first so the newest change lands last.
-            val ops = (db.listSyncOperations("pending") + db.listSyncOperations("failed"))
-                .sortedBy { it.createdAt }
-            var ok = true
-            ops.forEach { op ->
-                val pushed = when (op.entityType) {
-                    "note" -> db.getNote(op.entityId)?.let { syncClient.pushNote(it) } ?: true
-                    else -> true
-                }
-                db.markSyncOperation(op.id, if (pushed) "synced" else "failed", if (pushed) null else "Push failed")
-                ok = ok && pushed
+            val startedAt = System.currentTimeMillis()
+            // Failed notes are retried too.
+            val ids = (db.queuedNoteIds("failed") + db.queuedNoteIds("pending")).distinct()
+            var failures = 0
+            ids.forEach { id ->
+                val pushed = db.getNote(id)?.let { syncClient.pushNote(it) } ?: true
+                if (!pushed) failures++
+                db.markNoteOps(id, if (pushed) "synced" else "failed", if (pushed) null else "Push failed", startedAt)
             }
-            runOnUiThread { Toast.makeText(this, if (ok) "Sync queue processed" else "Some items did not sync", Toast.LENGTH_SHORT).show() }
+            runOnUiThread {
+                syncRunning = false
+                val message = if (failures == 0) "Synced" else "$failures didn’t sync"
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                if (screen == Screen.HOME) showHome()
+            }
         }.start()
     }
 
-    private fun vertical() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setBackgroundColor(0xFF0C0C10.toInt())
+    internal fun shortcutsDialog() {
+        val shortcuts = db.listShortcuts()
+        val labels = shortcuts.map { "${it.label} (${it.targetType})" }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Shortcuts")
+            .setItems(if (labels.isEmpty()) arrayOf("No shortcuts") else labels) { _, which ->
+                shortcuts.getOrNull(which)?.let { openShortcut(it) }
+            }
+            .show()
     }
 
-    private fun horizontal() = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-    }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun hideKeyboard() {
-        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(search.windowToken, 0)
+    private companion object {
+        const val OPEN_NOTE = "open_note"
     }
 }

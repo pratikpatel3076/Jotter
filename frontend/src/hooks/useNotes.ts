@@ -95,22 +95,40 @@ export function useNotes() {
     [updateNoteInStore],
   )
 
+  const handleRestoreNote = useCallback(
+    async (id: string) => {
+      await restoreNote(id)
+      await refreshAll()
+      toast.success('Note restored')
+    },
+    [refreshAll],
+  )
+
   const handleDeleteNote = useCallback(
     async (id: string) => {
       await softDeleteNote(id)
       removeNote(id)
-      toast.success('Note moved to trash')
+      toast('Moved to trash', { duration: 8000, action: { label: 'Undo', onClick: () => void handleRestoreNote(id) } })
     },
-    [removeNote],
+    [removeNote, handleRestoreNote],
+  )
+
+  const handleUnarchiveNote = useCallback(
+    async (id: string) => {
+      await updateNote(id, { is_archived: false })
+      await refreshAll()
+    },
+    [refreshAll],
   )
 
   const handleArchiveNote = useCallback(
     async (id: string, archived: boolean) => {
-      const note = await updateNote(id, { is_archived: archived })
-      updateNoteInStore(note)
-      if (archived) removeNote(id)
+      if (!archived) return handleUnarchiveNote(id)
+      await updateNote(id, { is_archived: true })
+      removeNote(id)
+      toast('Archived', { duration: 8000, action: { label: 'Undo', onClick: () => void handleUnarchiveNote(id) } })
     },
-    [updateNoteInStore, removeNote],
+    [removeNote, handleUnarchiveNote],
   )
 
   const handlePinNote = useCallback(
@@ -127,15 +145,6 @@ export function useNotes() {
       updateNoteInStore(note)
     },
     [updateNoteInStore],
-  )
-
-  const handleRestoreNote = useCallback(
-    async (id: string) => {
-      await restoreNote(id)
-      await refreshAll()
-      toast.success('Note restored')
-    },
-    [refreshAll],
   )
 
   // ── Sync ──────────────────────────────────────────────────────────────────
@@ -243,6 +252,7 @@ export function useNotes() {
     pinNote: handlePinNote,
     favoriteNote: handleFavoriteNote,
     restoreNote: handleRestoreNote,
+    unarchiveNote: handleUnarchiveNote,
     syncNow,
     createNotebook: handleCreateNotebook,
     updateNotebook: handleUpdateNotebook,

@@ -99,7 +99,8 @@ async def _sync_note(db: AsyncSession, user_id: str, client_id: str, operation: 
             existing.sync_version += 1
         return existing.id if existing else client_id
 
-    if operation == "create" or (operation == "update" and not existing):
+    # Keyed on the row, not the operation: Android pushes every change as "create".
+    if existing is None:
         note = Note(
             id=str(uuid.uuid4()),
             client_id=client_id,
@@ -130,26 +131,26 @@ async def _sync_note(db: AsyncSession, user_id: str, client_id: str, operation: 
         await db.flush()
         return note.id
 
-    if operation == "update" and existing:
-        existing.encrypted_title = payload.get("encrypted_title", existing.encrypted_title)
-        existing.encrypted_payload = payload.get("encrypted_payload", existing.encrypted_payload)
-        existing.iv = payload.get("iv", existing.iv)
-        existing.content_hash = payload.get("content_hash", existing.content_hash)
-        existing.color = payload.get("color", existing.color)
-        existing.source_url = payload.get("source_url", existing.source_url)
-        existing.category_names = _json_text(payload.get("category_names")) if "category_names" in payload else existing.category_names
-        existing.group_id = payload.get("group_id", existing.group_id)
-        existing.sort_order = payload.get("sort_order", existing.sort_order)
-        existing.reminder_at = _parse_dt(payload.get("reminder_at")) or existing.reminder_at
-        existing.due_at = _parse_dt(payload.get("due_at")) or existing.due_at
-        existing.is_pinned = payload.get("is_pinned", existing.is_pinned)
-        existing.is_favorite = payload.get("is_favorite", existing.is_favorite)
-        existing.is_archived = payload.get("is_archived", existing.is_archived)
-        existing.notebook_id = payload.get("notebook_id", existing.notebook_id)
-        existing.sync_version += 1
-        return existing.id
-
-    return client_id
+    # A push that is not a delete means the note is alive on the sender (undo, restore).
+    existing.is_deleted = False
+    existing.deleted_at = None
+    existing.encrypted_title = payload.get("encrypted_title", existing.encrypted_title)
+    existing.encrypted_payload = payload.get("encrypted_payload", existing.encrypted_payload)
+    existing.iv = payload.get("iv", existing.iv)
+    existing.content_hash = payload.get("content_hash", existing.content_hash)
+    existing.color = payload.get("color", existing.color)
+    existing.source_url = payload.get("source_url", existing.source_url)
+    existing.category_names = _json_text(payload.get("category_names")) if "category_names" in payload else existing.category_names
+    existing.group_id = payload.get("group_id", existing.group_id)
+    existing.sort_order = payload.get("sort_order", existing.sort_order)
+    existing.reminder_at = _parse_dt(payload.get("reminder_at")) or existing.reminder_at
+    existing.due_at = _parse_dt(payload.get("due_at")) or existing.due_at
+    existing.is_pinned = payload.get("is_pinned", existing.is_pinned)
+    existing.is_favorite = payload.get("is_favorite", existing.is_favorite)
+    existing.is_archived = payload.get("is_archived", existing.is_archived)
+    existing.notebook_id = payload.get("notebook_id", existing.notebook_id)
+    existing.sync_version += 1
+    return existing.id
 
 
 async def _sync_notebook(db: AsyncSession, user_id: str, client_id: str, operation: str, payload: dict) -> str:

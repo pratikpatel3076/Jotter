@@ -222,8 +222,9 @@ export async function restoreNote(id: string): Promise<void> {
   const existing = await getNote(id)
   if (!existing) return
   const ts = now()
-  await saveNote({ ...existing, is_deleted: 0, deleted_at: null, sync_status: 'pending_update', local_updated_at: ts })
-  await queueSync(userId, 'note', id, 'update', existing)
+  const restored: LocalNote = { ...existing, is_deleted: 0, deleted_at: null, sync_status: 'pending_update', local_updated_at: ts }
+  await saveNote(restored)
+  await queueSync(userId, 'note', id, 'update', restored)
 }
 
 export async function permanentDeleteNote(id: string): Promise<void> {
@@ -283,15 +284,15 @@ function localNoteToNote(raw: LocalNote, title: string, content: string): Note {
     category_names: normalizeCategories(raw.category_names),
     group_id: raw.group_id ?? null,
     sort_order: raw.sort_order ?? 0,
-    reminder_at: raw.reminder_at,
-    due_at: raw.due_at,
+    reminder_at: serverTime(raw.reminder_at),
+    due_at: serverTime(raw.due_at),
     is_pinned: raw.is_pinned === 1,
     is_favorite: raw.is_favorite === 1,
     is_archived: raw.is_archived === 1,
     is_deleted: raw.is_deleted === 1,
     sync_status: raw.sync_status,
-    created_at: raw.created_at,
-    updated_at: raw.local_updated_at,
+    created_at: serverTime(raw.created_at)!,
+    updated_at: serverTime(raw.local_updated_at)!,
   }
 }
 
@@ -413,18 +414,18 @@ export async function applyPulledSync(data: {
       category_names: arrayOfStrings(note.category_names),
       group_id: stringOrNull(note.group_id),
       sort_order: Number(note.sort_order ?? 0),
-      reminder_at: stringOrNull(note.reminder_at),
-      due_at: stringOrNull(note.due_at),
+      reminder_at: serverTime(note.reminder_at),
+      due_at: serverTime(note.due_at),
       is_pinned: boolToNum(note.is_pinned),
       is_favorite: boolToNum(note.is_favorite),
       is_archived: boolToNum(note.is_archived),
       is_deleted: boolToNum(note.is_deleted),
       sync_status: 'synced',
       sync_version: Number(note.sync_version ?? 1),
-      local_updated_at: stringOrNull(note.updated_at) ?? now(),
-      server_updated_at: stringOrNull(note.updated_at),
-      created_at: stringOrNull(note.created_at) ?? now(),
-      deleted_at: stringOrNull(note.deleted_at),
+      local_updated_at: serverTime(note.updated_at) ?? now(),
+      server_updated_at: serverTime(note.updated_at),
+      created_at: serverTime(note.created_at) ?? now(),
+      deleted_at: serverTime(note.deleted_at),
     }
     if (!local || !String(local.sync_status).startsWith('pending_')) await saveNote(incoming)
   }
@@ -453,8 +454,8 @@ export async function applyPulledSync(data: {
       upload_status: 'uploaded',
       sync_status: 'synced',
       sync_version: Number(att.sync_version ?? 1),
-      created_at: stringOrNull(att.created_at) ?? now(),
-      updated_at: stringOrNull(att.updated_at) ?? now(),
+      created_at: serverTime(att.created_at) ?? now(),
+      updated_at: serverTime(att.updated_at) ?? now(),
     }
     if (!local || !String(local.sync_status).startsWith('pending_')) await saveAttachment(incoming)
   }
@@ -467,6 +468,12 @@ async function getAllLocalRawTags(): Promise<LocalTag[]> {
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+/** The server's times are UTC but may arrive without a zone, which would be read as local time. */
+function serverTime(value: unknown): string | null {
+  const text = stringOrNull(value)
+  return text && !/(Z|[+-]\d\d:?\d\d)$/i.test(text) ? `${text}Z` : text
 }
 
 function arrayOfStrings(value: unknown): string[] {
@@ -498,7 +505,7 @@ function localAttachmentToAttachment(raw: LocalAttachment, fileName: string, sea
     local_file_path: raw.local_file_path,
     search_text: searchText,
     upload_status: raw.upload_status,
-    created_at: raw.created_at,
+    created_at: serverTime(raw.created_at)!,
   }
 }
 
